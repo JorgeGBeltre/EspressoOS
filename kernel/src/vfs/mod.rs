@@ -174,6 +174,26 @@ fn table_of(tables: &mut BTreeMap<Pid, FdTable>, pid: Pid) -> KResult<&mut FdTab
     tables.get_mut(&pid).ok_or(KError::BadFd)
 }
 
+fn check_dir_write_perm(parent: &Arc<dyn Inode>) -> KResult<()> {
+    let (uid, gid) = crate::scheduler::process::caller_creds();
+    if uid == 0 {
+        return Ok(());
+    }
+    let meta = parent.meta();
+    let shift = if uid == meta.uid {
+        6
+    } else if gid == meta.gid {
+        3
+    } else {
+        0
+    };
+    let bits = (meta.mode >> shift) & 0o7;
+    if (bits & 0o3) != 0o3 {
+        return Err(KError::PermissionDenied);
+    }
+    Ok(())
+}
+
 fn create_path(path: &str, kind: InodeKind) -> KResult<Arc<dyn Inode>> {
     let norm = mount::normalize(path)?;
     let (parent_path, name) = mount::split_parent(&norm)?;
@@ -184,7 +204,18 @@ fn create_path(path: &str, kind: InodeKind) -> KResult<Arc<dyn Inode>> {
     if parent.kind() != InodeKind::Dir {
         return Err(KError::NotADirectory);
     }
-    parent.create(name, kind)
+    check_dir_write_perm(&parent)?;
+    let node = parent.create(name, kind)?;
+    if kind == InodeKind::File || kind == InodeKind::Dir {
+        let umask = crate::scheduler::process::caller_umask();
+        let base_mode = if kind == InodeKind::Dir { 0o0777 } else { 0o0666 };
+        let _ = node.set_mode((base_mode & !umask) & 0o0777);
+        let (uid, gid) = crate::scheduler::process::caller_creds();
+        if uid != 0 || gid != 0 {
+            let _ = node.set_owner(Some(uid), Some(gid));
+        }
+    }
+    Ok(node)
 }
 
 fn check_open_perms(inode: &Arc<dyn Inode>, flags: OpenFlags) -> KResult<()> {
@@ -411,6 +442,7 @@ pub fn unlink(path: &str) -> KResult<()> {
     let norm = mount::normalize(path)?;
     let (parent_path, name) = mount::split_parent(&norm)?;
     let parent = mount::resolve(parent_path)?;
+    check_dir_write_perm(&parent)?;
     parent.unlink(name)
 }
 
@@ -649,6 +681,7 @@ pub fn symlink(target: &str, link_path: &str) -> KResult<()> {
     if parent.kind() != InodeKind::Dir {
         return Err(KError::NotADirectory);
     }
+    check_dir_write_perm(&parent)?;
     parent.create_symlink(name, target)?;
     Ok(())
 }
@@ -709,6 +742,12 @@ pub fn rename(old_path: &str, new_path: &str) -> KResult<()> {
     if !Arc::ptr_eq(&fs_old, &fs_new) {
         return Err(KError::NotSupported);
     }
+    let (old_parent_path, _) = mount::split_parent(&old_norm)?;
+    let (new_parent_path, _) = mount::split_parent(&new_norm)?;
+    let old_parent = mount::resolve(old_parent_path)?;
+    let new_parent = mount::resolve(new_parent_path)?;
+    check_dir_write_perm(&old_parent)?;
+    check_dir_write_perm(&new_parent)?;
     fs_old.rename(&rel_old, &rel_new)
 }
 
@@ -821,4 +860,57 @@ pub fn umount_user(target: &str) -> KResult<()> {
         return Err(KError::Busy);
     }
     mount::unmount(&norm)
+}
+
+/// Snapshot of `(fd, target_description)` for `/proc/<pid>/fd`.
+pub fn list_process_fds(pid: Pid) -> Vec<(Fd, String)> {
+    let entries: Vec<(Fd, InodeKind, u64, bool)> = {
+        let tables = PROCESS_FD_TABLES.lock();
+        let table = match tables.get(&pid) {
+            Some(t) => t,
+            None => return Vec::new(),
+        };
+        let mut raw = Vec::new();
+        for (idx, slot) in table.entries.iter().enumerate() {
+            if let Some(open) = slot {
+                let k = open.inode.kind();
+                let ino = open.inode.meta().ino;
+                let is_sock = open.inode.as_socket().is_some();
+                raw.push((idx as Fd, k, ino, is_sock));
+            }
+        }
+        raw
+    };
+
+    let mut out = Vec::with_capacity(entries.len());
+    for (fd, kind, ino, is_sock) in entries {
+        let desc = if is_sock {
+            alloc::format!("socket:[{}]", ino)
+        } else {
+            match kind {
+                InodeKind::Device => String::from("/dev/console"),
+                InodeKind::Fifo => alloc::format!("pipe:[{}]", ino),
+                InodeKind::Dir => alloc::format!("dir:[ino={}]", ino),
+                InodeKind::Symlink => alloc::format!("symlink:[ino={}]", ino),
+                InodeKind::File => alloc::format!("file:[ino={}]", ino),
+            }
+        };
+        out.push((fd, desc));
+    }
+    out
+}
+
+/// Snapshot of active POSIX advisory `flock` entries for `/proc/locks`.
+pub fn list_flocks() -> Vec<(u64, bool, u32)> {
+    let locks = FLOCK_TABLE.lock();
+    let mut out = Vec::new();
+    for ((_, ino), entry) in locks.iter() {
+        if let Some(ex) = entry.exclusive {
+            out.push((*ino, true, ex));
+        }
+        for &sh in &entry.shared {
+            out.push((*ino, false, sh));
+        }
+    }
+    out
 }

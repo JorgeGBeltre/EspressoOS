@@ -165,6 +165,9 @@ impl crate::vfs::devfs::Device for WlanDevice {
         match cmd {
             WLAN_NOP => Ok(0),
             WLAN_CONNECT => {
+                if crate::scheduler::process::caller_creds().0 != 0 {
+                    return Err(KError::PermissionDenied);
+                }
                 // D-1: valida el struct Y cada puntero interno antes de leer memoria de
                 // usuario. `validate_user` es la misma barrera que usan read/write/spawn.
                 crate::syscall::handler::validate_user(
@@ -190,6 +193,9 @@ impl crate::vfs::devfs::Device for WlanDevice {
                 Ok(0)
             }
             WLAN_DISCONNECT => {
+                if crate::scheduler::process::caller_creds().0 != 0 {
+                    return Err(KError::PermissionDenied);
+                }
                 request_disconnect();
                 Ok(0)
             }

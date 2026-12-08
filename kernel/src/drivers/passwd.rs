@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use super::ssh::crypto_rng::HwRng;
 
 pub const SET_PASSWORD_CMD: u32 = 0;
+pub const VERIFY_PASSWORD_CMD: u32 = 1;
 
 const USER_MAX: usize = 64;
 const PASS_MAX: usize = 128;
@@ -187,7 +188,10 @@ impl crate::vfs::devfs::Device for PasswdDevice {
     }
     fn ioctl(&self, cmd: u32, arg: usize) -> KResult<usize> {
         match cmd {
-            SET_PASSWORD_CMD => {
+            SET_PASSWORD_CMD | VERIFY_PASSWORD_CMD => {
+                if cmd == SET_PASSWORD_CMD && crate::scheduler::process::caller_creds().0 != 0 {
+                    return Err(KError::PermissionDenied);
+                }
                 crate::syscall::handler::validate_user(arg, core::mem::size_of::<PasswdReq>())?;
                 let req = unsafe { &*(arg as *const PasswdReq) };
                 if req.user_len == 0
@@ -217,6 +221,13 @@ impl crate::vfs::devfs::Device for PasswdDevice {
                 let user = core::str::from_utf8(&ubuf[..req.user_len])
                     .map_err(|_| KError::InvalidArgument)?;
                 let pass = &pbuf[..req.pass_len];
+
+                if cmd == VERIFY_PASSWORD_CMD {
+                    return match super::ssh::auth::check_password(user, pass) {
+                        super::ssh::auth::AuthResult::Success => Ok(1),
+                        _ => Err(KError::PermissionDenied),
+                    };
+                }
 
                 let hashed = hash_field(pass)?;
                 let mut existing = String::new();

@@ -1,7 +1,43 @@
 #![no_std]
 #![no_main]
 
-use libc::{arg, chdir, close, getuid_gid, open, println, read, setuid_gid, spawn, waitpid, O_RDONLY};
+use libc::{
+    arg, chdir, close, getuid_gid, open, print, println, read, setuid_gid, spawn,
+    verify_user_password, waitpid, yield_now, O_RDONLY,
+};
+
+fn read_password(buf: &mut [u8; 64]) -> usize {
+    print!("Password: ");
+    let mut len = 0usize;
+    loop {
+        let mut c = [0u8; 1];
+        let n = read(0, &mut c);
+        if n <= 0 {
+            yield_now();
+            continue;
+        }
+        match c[0] {
+            b'\r' | b'\n' => {
+                println!();
+                return len;
+            }
+            0x08 | 0x7f => {
+                if len > 0 {
+                    len -= 1;
+                }
+            }
+            0x03 | 0x04 => {
+                println!();
+                return 0;
+            }
+            b if b >= 0x20 && b < 0x7f && len < buf.len() => {
+                buf[len] = b;
+                len += 1;
+            }
+            _ => {}
+        }
+    }
+}
 
 fn parse_u32(s: &str) -> Option<u32> {
     if s.is_empty() {
@@ -88,8 +124,12 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
 
     let (caller_uid, _) = getuid_gid();
     if caller_uid != 0 && caller_uid != uid {
-        println!("su: Authentication failure (UID {} cannot switch without root)", caller_uid);
-        return 1;
+        let mut pw_buf = [0u8; 64];
+        let pw_len = read_password(&mut pw_buf);
+        if pw_len == 0 || !verify_user_password(target_user, &pw_buf[..pw_len]) {
+            println!("su: Authentication failure");
+            return 1;
+        }
     }
 
     if setuid_gid(uid, gid) < 0 {

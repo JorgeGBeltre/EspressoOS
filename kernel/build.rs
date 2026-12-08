@@ -35,6 +35,13 @@ const APPS: &[&str] = &[
     "file", "readelf", "tac", "pgrep", "pkill", "shred",
     "sed", "lscpu", "useradd", "flock",
     "userdel", "groupadd", "systemctl",
+    "journalctl", "hostnamectl", "timedatectl", "localectl",
+    "systemd-tmpfiles", "systemd-analyze", "coredumpctl",
+    "printf", "rmdir", "install", "stty", "sha256sum", "md5sum",
+    "login", "usermod", "groupdel", "chpasswd", "nologin", "last",
+    "pstree", "pidof", "killall", "pmap", "pwdx",
+    "findmnt", "mountpoint", "lsblk", "lslocks", "uuidgen", "ss",
+    "gzip", "awk",
 ];
 
 // Every binary links at the same address and the loader relocates it into whatever
@@ -270,6 +277,165 @@ fn with_fixup_trailer(elf: &[u8], fixups: &[u32]) -> Vec<u8> {
     v
 }
 
+const SHF_ALLOC: u32 = 0x2;
+const SHT_STRTAB: u32 = 3;
+
+fn wr16(d: &mut [u8], o: usize, v: u16) {
+    d[o..o + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+fn wr32(d: &mut [u8], o: usize, v: u32) {
+    d[o..o + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn align4(v: &mut Vec<u8>) {
+    while v.len() % 4 != 0 {
+        v.push(0);
+    }
+}
+
+/// Repacks a `--emit-relocs` ELF32 image after `extract_fixups` has digested `.rela.*`,
+/// keeping `Elf32Header`, tightly packed `PT_LOAD` segments, and compact `SHF_ALLOC`
+/// section headers (`.text`, `.rodata`, `.data`, `.bss`, `.shstrtab`) while shedding
+/// non-alloc `.symtab`, `.strtab`, `.rela.*`, and 4 KB alignment padding (~69% of bytes).
+fn compact_elf(d: &[u8]) -> Vec<u8> {
+    let phoff = rd32(d, 0x1c) as usize;
+    let shoff = rd32(d, 0x20) as usize;
+    let phentsize = rd16(d, 0x2a) as usize;
+    let phnum = rd16(d, 0x2c) as usize;
+    let shentsize = rd16(d, 0x2e) as usize;
+    let shnum = rd16(d, 0x30) as usize;
+    let shstrndx = rd16(d, 0x32) as usize;
+
+    // Collect PT_LOAD segments: (orig_off, vaddr, paddr, filesz, memsz, flags)
+    let mut loads: Vec<(u32, u32, u32, u32, u32, u32)> = Vec::new();
+    for i in 0..phnum {
+        let o = phoff + i * phentsize;
+        let pt = rd32(d, o);
+        let pm = rd32(d, o + 20);
+        if pt == PT_LOAD && pm > 0 {
+            loads.push((
+                rd32(d, o + 4),
+                rd32(d, o + 8),
+                rd32(d, o + 12),
+                rd32(d, o + 16),
+                pm,
+                rd32(d, o + 24),
+            ));
+        }
+    }
+
+    let ph_table_off = 52usize;
+    let ph_table_len = loads.len() * 32;
+    let mut out = vec![0u8; ph_table_off + ph_table_len];
+    out[..52].copy_from_slice(&d[..52]);
+    align4(&mut out);
+
+    // Emit tightly packed PT_LOAD segment bytes and record (vaddr, memsz, new_file_off, filesz)
+    let mut mapped_loads: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(loads.len());
+    for (idx, &(orig_off, vaddr, paddr, filesz, memsz, flags)) in loads.iter().enumerate() {
+        align4(&mut out);
+        let new_off = out.len() as u32;
+        if filesz > 0 {
+            let s = orig_off as usize;
+            let e = s + filesz as usize;
+            out.extend_from_slice(&d[s..e]);
+        }
+        mapped_loads.push((vaddr, memsz, new_off, filesz));
+
+        let po = ph_table_off + idx * 32;
+        wr32(&mut out, po, PT_LOAD);
+        wr32(&mut out, po + 4, new_off);
+        wr32(&mut out, po + 8, vaddr);
+        wr32(&mut out, po + 12, paddr);
+        wr32(&mut out, po + 16, filesz);
+        wr32(&mut out, po + 20, memsz);
+        wr32(&mut out, po + 24, flags);
+        wr32(&mut out, po + 28, 4);
+    }
+
+    // Collect SHF_ALLOC section headers so `readelf -S` and `size` keep full fidelity.
+    let mut shstrtab = vec![0u8];
+    let mut kept_shdrs: Vec<[u8; 40]> = Vec::new();
+    if shoff > 0 && shnum > 0 && shstrndx < shnum && shentsize == 40 {
+        let str_sh_off = shoff + shstrndx * shentsize;
+        let orig_stro = rd32(d, str_sh_off + 16) as usize;
+        for i in 1..shnum {
+            let o = shoff + i * shentsize;
+            let sh_flags = rd32(d, o + 8);
+            if (sh_flags & SHF_ALLOC) == 0 {
+                continue;
+            }
+            let nm_off = orig_stro + rd32(d, o) as usize;
+            let nm_end = d[nm_off..].iter().position(|&c| c == 0).unwrap_or(0) + nm_off;
+            let new_nm = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(&d[nm_off..nm_end]);
+            shstrtab.push(0);
+
+            let sh_type = rd32(d, o + 4);
+            let sh_addr = rd32(d, o + 12);
+            let sh_size = rd32(d, o + 20);
+            let sh_align = rd32(d, o + 32);
+            let sh_entsz = rd32(d, o + 36);
+
+            let new_sh_off = if sh_type == SHT_NOBITS {
+                0
+            } else {
+                mapped_loads
+                    .iter()
+                    .find(|&&(lv, lm, _, _)| sh_addr >= lv && sh_addr < lv + lm)
+                    .map(|&(lv, _, loff, _)| loff + (sh_addr - lv))
+                    .unwrap_or(0)
+            };
+
+            let mut sh = [0u8; 40];
+            wr32(&mut sh, 0, new_nm);
+            wr32(&mut sh, 4, sh_type);
+            wr32(&mut sh, 8, sh_flags);
+            wr32(&mut sh, 12, sh_addr);
+            wr32(&mut sh, 16, new_sh_off);
+            wr32(&mut sh, 20, sh_size);
+            wr32(&mut sh, 32, sh_align);
+            wr32(&mut sh, 36, sh_entsz);
+            kept_shdrs.push(sh);
+        }
+    }
+
+    let shstr_name_off = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".shstrtab\0");
+    let shstr_file_off = out.len() as u32;
+    let shstr_len = shstrtab.len() as u32;
+    out.extend_from_slice(&shstrtab);
+    align4(&mut out);
+
+    let new_shoff = out.len() as u32;
+    // [0] SHT_NULL
+    out.extend_from_slice(&[0u8; 40]);
+    for sh in &kept_shdrs {
+        out.extend_from_slice(sh);
+    }
+    // [last] .shstrtab
+    let mut str_sh = [0u8; 40];
+    wr32(&mut str_sh, 0, shstr_name_off);
+    wr32(&mut str_sh, 4, SHT_STRTAB);
+    wr32(&mut str_sh, 16, shstr_file_off);
+    wr32(&mut str_sh, 20, shstr_len);
+    wr32(&mut str_sh, 32, 1);
+    out.extend_from_slice(&str_sh);
+
+    let new_shnum = (2 + kept_shdrs.len()) as u16;
+    let new_shstrndx = (1 + kept_shdrs.len()) as u16;
+    wr32(&mut out, 0x1c, ph_table_off as u32);
+    wr32(&mut out, 0x20, new_shoff);
+    wr16(&mut out, 0x2a, 32);
+    wr16(&mut out, 0x2c, loads.len() as u16);
+    wr16(&mut out, 0x2e, 40);
+    wr16(&mut out, 0x30, new_shnum);
+    wr16(&mut out, 0x32, new_shstrndx);
+
+    out
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=../userland/apps/src");
     println!("cargo:rerun-if-changed=../userland/libc/src");
@@ -364,14 +530,16 @@ SECTIONS {{\n\
 
         let elf = fs::read(&p).unwrap_or_else(|e| panic!("no se pudo leer {}: {e}", p.display()));
         let fixups = extract_fixups(name, &elf);
+        let slim_elf = compact_elf(&elf);
         println!(
-            "cargo:warning=userland {name}: {} fixups ({} B de tabla)",
+            "cargo:warning=userland {name}: {} -> {} B ({} fixups)",
+            elf.len(),
+            slim_elf.len(),
             fixups.len(),
-            fixups.len() * 4
         );
 
         let img = img_dir.join(name);
-        fs::write(&img, with_fixup_trailer(&elf, &fixups)).unwrap();
+        fs::write(&img, with_fixup_trailer(&slim_elf, &fixups)).unwrap();
         let ps = img.to_str().unwrap().replace('\\', "/");
         writeln!(f, "    (\"{name}\", include_bytes!(\"{ps}\")),").unwrap();
     }

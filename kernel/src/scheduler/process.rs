@@ -47,6 +47,8 @@ pub struct Process {
     root_dir: String,
     pub uid: u16,
     pub gid: u16,
+    pub umask: u16,
+    pub nice: i8,
     pub session_id: u32,
 
     pub pending_signals: u32,
@@ -230,6 +232,8 @@ pub fn register_process(
         .unwrap_or_else(|| String::from("/"));
     let uid = parent_ref.map(|p| p.uid).unwrap_or(0);
     let gid = parent_ref.map(|p| p.gid).unwrap_or(0);
+    let umask = parent_ref.map(|p| p.umask).unwrap_or(0o022);
+    let nice = parent_ref.map(|p| p.nice).unwrap_or(0);
     let session_id = parent_ref.map(|p| p.session_id).unwrap_or(0);
 
     let proc = Process {
@@ -246,6 +250,8 @@ pub fn register_process(
         root_dir,
         uid,
         gid,
+        umask,
+        nice,
         session_id,
         pending_signals: 0,
         signal_handlers: [0; 32],
@@ -322,6 +328,152 @@ pub fn caller_creds() -> (u16, u16) {
             .unwrap_or((0, 0)),
         None => (0, 0),
     }
+}
+
+pub const fn nice_to_prio(nice: i8) -> u8 {
+    let p = 20i32 - (nice as i32);
+    if p < 1 {
+        1
+    } else if p > 40 {
+        40
+    } else {
+        p as u8
+    }
+}
+
+pub fn caller_nice() -> i8 {
+    match get_current_pid() {
+        Some(pid) => PROCESS_TABLE
+            .lock()
+            .table
+            .get(&pid)
+            .map(|p| p.nice)
+            .unwrap_or(0),
+        None => 0,
+    }
+}
+
+pub fn caller_umask() -> u16 {
+    match get_current_pid() {
+        Some(pid) => PROCESS_TABLE
+            .lock()
+            .table
+            .get(&pid)
+            .map(|p| p.umask)
+            .unwrap_or(0o022),
+        None => 0o022,
+    }
+}
+
+pub fn set_caller_umask(new_mask: u16) -> u16 {
+    let masked = new_mask & 0o0777;
+    match get_current_pid() {
+        Some(pid) => {
+            let mut pt = PROCESS_TABLE.lock();
+            if let Some(proc) = pt.table.get_mut(&pid) {
+                let old = proc.umask;
+                proc.umask = masked;
+                old
+            } else {
+                0o022
+            }
+        }
+        None => 0o022,
+    }
+}
+
+pub fn get_process_nice(target_pid: Pid) -> KResult<i8> {
+    let resolved = if target_pid == 0 {
+        get_current_pid().ok_or(KError::NotFound)?
+    } else {
+        target_pid
+    };
+    PROCESS_TABLE
+        .lock()
+        .table
+        .get(&resolved)
+        .map(|p| p.nice)
+        .ok_or(KError::NotFound)
+}
+
+pub fn set_process_nice(target_pid: Pid, req_nice: i8) -> KResult<()> {
+    let caller_pid = get_current_pid();
+    let clamped = req_nice.clamp(-20, 19);
+    let target = if target_pid == 0 {
+        caller_pid.ok_or(KError::NotFound)?
+    } else {
+        target_pid
+    };
+
+    // Preserve lock ordering: inspect/mutate PROCESS_TABLE first, drop it, then update SCHED.
+    let tid = {
+        let mut pt = PROCESS_TABLE.lock();
+        let caller_uid = caller_pid
+            .and_then(|cp| pt.table.get(&cp))
+            .map(|p| p.uid)
+            .unwrap_or(0);
+        let proc = pt.table.get_mut(&target).ok_or(KError::NotFound)?;
+        if caller_uid != 0 {
+            if proc.uid != caller_uid || clamped < proc.nice {
+                return Err(KError::PermissionDenied);
+            }
+        }
+        proc.nice = clamped;
+        proc.main_task
+    };
+    super::set_task_priority(tid, nice_to_prio(clamped));
+    Ok(())
+}
+
+pub fn process_cwd(pid: Pid) -> Option<String> {
+    PROCESS_TABLE.lock().table.get(&pid).map(|p| {
+        if p.root_dir == "/" || p.root_dir.is_empty() {
+            p.cwd.clone()
+        } else if let Some(rel) = p.cwd.strip_prefix(&p.root_dir) {
+            if rel.is_empty() {
+                String::from("/")
+            } else {
+                String::from(rel)
+            }
+        } else {
+            String::from("/")
+        }
+    })
+}
+
+pub fn fault_caller_info() -> (Pid, u16, String) {
+    let tid = super::current();
+    let pt = PROCESS_TABLE.lock();
+    if let Some(pid) = pt.pid_of_tid(tid) {
+        if let Some(p) = pt.table.get(&pid) {
+            return (pid, p.uid, p.name.clone());
+        }
+    }
+    (0, 0, String::from("user"))
+}
+
+pub fn terminate_current_on_fault(code: i32) {
+    let current_tid = super::current();
+    super::mark_zombie(code);
+    let parent_to_wake = {
+        let mut pt = PROCESS_TABLE.lock();
+        let current_pid = pt.pid_of_tid(current_tid);
+        let parent_pid = match current_pid.and_then(|pid| pt.table.get_mut(&pid)) {
+            Some(proc) => {
+                proc.state = ProcessState::Zombie;
+                proc.exit_code = code;
+                proc.parent_pid
+            }
+            None => None,
+        };
+        parent_pid
+            .and_then(|p| pt.table.get(&p))
+            .map(|p| p.main_task)
+    };
+    if let Some(parent_tid) = parent_to_wake {
+        super::unblock_task(parent_tid);
+    }
+    super::set_need_resched();
 }
 
 pub fn set_caller_creds(uid: u16, gid: u16) -> KResult<()> {

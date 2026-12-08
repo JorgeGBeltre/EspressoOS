@@ -6,6 +6,7 @@
 extern crate alloc;
 
 mod arch;
+mod coredump;
 mod drivers;
 mod fs;
 mod klog;
@@ -33,9 +34,13 @@ use crate::prelude::*;
 
 const LED_GPIO: u8 = 2;
 
-const PRIO_DEFAULT: u8 = 10;
+const PRIO_DEFAULT: u8 = 20;
 
 const HEARTBEAT_MS: u64 = 500;
+
+pub static BOOT_VFS_MS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub static BOOT_USERLAND_MS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub static BOOT_READY_MS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 // El `net` task es el más profundo del sistema: hace el trabajo de radio bloqueante
 // (scan_n / connect / DHCP) Y ahora, tras R2, drena la cola de ioctls de wifi (D-4). El
@@ -198,6 +203,8 @@ fn main() -> ! {
     let _ = vfs::mkdir("/mnt");
     let _ = vfs::mkdir("/mnt/lfs");
     let _ = vfs::mkdir("/etc/services.d");
+    let _ = vfs::mkdir("/etc/tmpfiles.d");
+    coredump::init();
 
     match fs::littlefs::LittleFs::mount_default() {
         Ok(lfs) => {
@@ -230,10 +237,18 @@ fn main() -> ! {
     klog::log_msg("EspressoOS 0.2.0-dev (xtensa-esp32s3-none-elf) kernel initialized");
     klog::log_msg("Memory: 128 KB SRAM heap + 8 MB Octal PSRAM (32 x 32 KB PSRAM-Exec slots)");
     klog::log_msg("VFS: mounted devfs, espfs (/), littlefs (/mnt/lfs), ramfs (/tmp, /run, /mnt), procfs, sysfs");
+    BOOT_VFS_MS.store(
+        arch::xtensa::timer::uptime_ms() as u32,
+        core::sync::atomic::Ordering::Relaxed,
+    );
 
     install_userland();
 
     init_etc_files();
+    BOOT_USERLAND_MS.store(
+        arch::xtensa::timer::uptime_ms() as u32,
+        core::sync::atomic::Ordering::Relaxed,
+    );
 
     if let Err(e) = drivers::i2c::init(peripherals.I2C0, peripherals.GPIO8, peripherals.GPIO9) {
         println!("[kernel] warning: i2c::init failed: {:?}", e);
@@ -326,6 +341,10 @@ fn main() -> ! {
     }
 
     println!("[kernel] starting the scheduler...");
+    BOOT_READY_MS.store(
+        arch::xtensa::timer::uptime_ms() as u32,
+        core::sync::atomic::Ordering::Relaxed,
+    );
 
     scheduler::run();
 }
@@ -518,6 +537,18 @@ fn install_userland() {
         );
     } else {
         println!("[kernel] userland: all binaries are up to date in EspFs");
+    }
+
+    // LFS 13.1 canonical /bin symlinks ([ -> test, gunzip/zcat -> gzip, lastb -> last, egrep/fgrep -> grep)
+    for (link, target) in [
+        ("/bin/[", "/bin/test"),
+        ("/bin/gunzip", "/bin/gzip"),
+        ("/bin/zcat", "/bin/gzip"),
+        ("/bin/lastb", "/bin/last"),
+        ("/bin/egrep", "/bin/grep"),
+        ("/bin/fgrep", "/bin/grep"),
+    ] {
+        let _ = vfs::symlink(target, link);
     }
 }
 
@@ -743,6 +774,26 @@ fn init_etc_files() {
     seed_if_missing(
         "/etc/services.conf",
         b"# Enabled Micro-Systemd units at boot (one unit per line)\nsyslog.service\n",
+    );
+    seed_if_missing(
+        "/etc/adjtime",
+        b"0.0 0 0.0\n0\nUTC\n",
+    );
+    seed_if_missing(
+        "/etc/timezone",
+        b"UTC\n",
+    );
+    seed_if_missing(
+        "/etc/tmpfiles.d/tmp.conf",
+        b"# /etc/tmpfiles.d/tmp.conf (LFS 13.1-systemd)\nd /tmp 1777 root root -\nd /var/tmp 1777 root root -\nd /run/lock 0755 root root -\nd /run/systemd 0755 root root -\n",
+    );
+    seed_if_missing(
+        "/etc/protocols",
+        b"# /etc/protocols (LFS 13.1 Iana-Etc subset)\nip\t0\tIP\nicmp\t1\tICMP\ntcp\t6\tTCP\nudp\t17\tUDP\nipv6\t41\tIPv6\n",
+    );
+    seed_if_missing(
+        "/etc/services",
+        b"# /etc/services (LFS 13.1 Iana-Etc subset)\nssh\t\t22/tcp\ndomain\t\t53/udp\ndomain\t\t53/tcp\nhttp\t\t80/tcp\nntp\t\t123/udp\nhttps\t\t443/tcp\nsyslog\t\t514/udp\n",
     );
 
     seed_if_missing(

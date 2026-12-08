@@ -64,6 +64,9 @@ impl crate::vfs::devfs::Device for PowerDevice {
         Err(KError::NotSupported)
     }
     fn ioctl(&self, cmd: u32, arg: usize) -> KResult<usize> {
+        if crate::scheduler::process::caller_creds().0 != 0 {
+            return Err(KError::PermissionDenied);
+        }
         match cmd {
             POWER_SLEEP => {
                 enter_light_sleep(arg as u64);

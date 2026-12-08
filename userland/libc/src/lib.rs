@@ -530,6 +530,63 @@ pub fn setuid_gid(uid: u32, gid: u32) -> isize {
     setuid(uid as u16, gid as u16)
 }
 
+pub fn getpriority(pid: u32) -> core::result::Result<i32, isize> {
+    let r = unsafe { syscall(48, 0, pid as usize, 0, 0, 0, 0) };
+    if r < 0 {
+        Err(r)
+    } else {
+        Ok(20 - (r as i32))
+    }
+}
+
+pub fn setpriority(pid: u32, nice: i32) -> isize {
+    unsafe { syscall(48, 1, pid as usize, (nice as isize) as usize, 0, 0, 0) }
+}
+
+pub fn umask(mask: u16) -> u16 {
+    (unsafe { syscall(49, mask as usize, 0, 0, 0, 0, 0) } & 0o0777) as u16
+}
+
+#[repr(C)]
+struct PasswdReq {
+    user_ptr: usize,
+    user_len: usize,
+    pass_ptr: usize,
+    pass_len: usize,
+}
+
+pub fn set_user_password(user: &str, pass: &[u8]) -> isize {
+    let fd = open("/dev/passwd", O_RDONLY);
+    if fd < 0 {
+        return fd;
+    }
+    let req = PasswdReq {
+        user_ptr: user.as_ptr() as usize,
+        user_len: user.len(),
+        pass_ptr: pass.as_ptr() as usize,
+        pass_len: pass.len(),
+    };
+    let r = ioctl(fd as i32, 0, &req as *const PasswdReq as usize);
+    close(fd as i32);
+    r
+}
+
+pub fn verify_user_password(user: &str, pass: &[u8]) -> bool {
+    let fd = open("/dev/passwd", O_RDONLY);
+    if fd < 0 {
+        return false;
+    }
+    let req = PasswdReq {
+        user_ptr: user.as_ptr() as usize,
+        user_len: user.len(),
+        pass_ptr: pass.as_ptr() as usize,
+        pass_len: pass.len(),
+    };
+    let r = ioctl(fd as i32, 1, &req as *const PasswdReq as usize);
+    close(fd as i32);
+    r > 0
+}
+
 #[no_mangle]
 pub extern "C" fn sigreturn_trampoline() {
     unsafe {

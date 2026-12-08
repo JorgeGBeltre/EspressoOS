@@ -132,6 +132,9 @@ impl crate::vfs::devfs::Device for WatchdogDevice {
                 Ok(if is_enabled() { 1 } else { 0 })
             }
             WDT_IOC_SET_TIMEOUT => {
+                if crate::scheduler::process::caller_creds().0 != 0 {
+                    return Err(KError::PermissionDenied);
+                }
                 if arg == 0 || arg > 3600 {
                     return Err(KError::InvalidArgument);
                 }
@@ -139,6 +142,9 @@ impl crate::vfs::devfs::Device for WatchdogDevice {
                 Ok(0)
             }
             WDT_IOC_ENABLE => {
+                if crate::scheduler::process::caller_creds().0 != 0 {
+                    return Err(KError::PermissionDenied);
+                }
                 set_enabled(arg != 0);
                 Ok(0)
             }

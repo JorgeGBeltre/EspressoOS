@@ -18,6 +18,26 @@ const QUANTUM_TICKS: u32 = 5;
 
 const IDLE_TID: Tid = 0;
 
+pub const PRIO_DEFAULT: u8 = 20;
+
+pub fn set_task_priority(tid: Tid, prio: u8) {
+    let clamped = prio.clamp(1, 40);
+    let _ = with_sched(|s| {
+        if let Some(t) = s.tasks.get_mut(&tid) {
+            t.priority = clamped;
+        }
+    });
+}
+
+pub fn task_stack_bounds(tid: Tid) -> Option<(usize, usize)> {
+    with_sched(|s| {
+        s.tasks
+            .get(&tid)
+            .map(|t| (t.stack_base as usize, t.stack_base as usize + t.stack_size))
+    })
+    .flatten()
+}
+
 struct Scheduler {
     tasks: BTreeMap<Tid, Box<Task>>,
 

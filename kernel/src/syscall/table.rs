@@ -98,6 +98,10 @@ pub enum Syscall {
     Getuid = 46,
 
     Setuid = 47,
+
+    Priority = 48,
+
+    Umask = 49,
 }
 
 impl Syscall {
@@ -151,6 +155,8 @@ impl Syscall {
             45 => Syscall::Tcsetpgrp,
             46 => Syscall::Getuid,
             47 => Syscall::Setuid,
+            48 => Syscall::Priority,
+            49 => Syscall::Umask,
             _ => return None,
         };
         Some(sc)

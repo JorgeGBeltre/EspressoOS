@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use libc::{arg, print, println, spawn, waitpid};
+use libc::{arg, getpriority, print, println, setpriority, spawn, waitpid};
 
 fn parse_i32(s: &str) -> Option<i32> {
     if s.is_empty() {
@@ -26,59 +26,65 @@ fn parse_i32(s: &str) -> Option<i32> {
         }
         val = val.saturating_mul(10).saturating_add((b - b'0') as i32);
     }
-    if neg {
-        Some(-val)
-    } else {
-        Some(val)
-    }
+    if neg { Some(-val) } else { Some(val) }
 }
 
 #[no_mangle]
 pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
+    let cur_nice = getpriority(0).unwrap_or(0);
     if argc == 1 {
-        // Without arguments, print default/current nice value
-        println!("0");
+        println!("{}", cur_nice);
         return 0;
     }
 
     let mut cmd_idx = 1;
-    let mut _increment = 10i32;
+    let mut increment = 10i32;
 
     let first = unsafe { arg(argv, 1) };
     if first == "-h" || first == "--help" {
         println!("Usage: nice [-n adjustment] [COMMAND [ARG...]]");
         println!("Run a program with modified scheduling priority (niceness)");
-        println!("  -n ADJUST  Add integer ADJUST to the priority (default: 10)");
         return 0;
     }
 
     if first == "-n" {
         if argc > 2 {
             if let Some(adj) = parse_i32(unsafe { arg(argv, 2) }) {
-                _increment = adj;
+                increment = adj;
                 cmd_idx = 3;
             } else {
-                cmd_idx = 2;
+                println!("nice: invalid adjustment '{}'", unsafe { arg(argv, 2) });
+                return 125;
             }
         } else {
             println!("nice: option requires an argument -- 'n'");
-            return 1;
+            return 125;
         }
     } else if first.starts_with("-n") && first.len() > 2 {
         if let Some(adj) = parse_i32(&first[2..]) {
-            _increment = adj;
+            increment = adj;
             cmd_idx = 2;
         }
-    } else if first.starts_with('-') && first.len() > 1 && first.as_bytes()[1] >= b'0' && first.as_bytes()[1] <= b'9' {
+    } else if first.starts_with('-')
+        && first.len() > 1
+        && first.as_bytes()[1] >= b'0'
+        && first.as_bytes()[1] <= b'9'
+    {
         if let Some(adj) = parse_i32(&first[1..]) {
-            _increment = adj;
+            increment = adj;
             cmd_idx = 2;
         }
     }
 
     if cmd_idx >= argc {
-        println!("0");
+        println!("{}", cur_nice);
         return 0;
+    }
+
+    let target_nice = cur_nice.saturating_add(increment).clamp(-20, 19);
+    if setpriority(0, target_nice) < 0 {
+        println!("nice: cannot set niceness {}: Permission denied", target_nice);
+        return 125;
     }
 
     let cmd = unsafe { arg(argv, cmd_idx) };
@@ -87,11 +93,11 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         cmd
     } else {
         let prefix = b"/bin/";
-        let cmd_bytes = cmd.as_bytes();
-        let total = prefix.len() + cmd_bytes.len();
+        let cb = cmd.as_bytes();
+        let total = prefix.len() + cb.len();
         if total < path_buf.len() {
             path_buf[..prefix.len()].copy_from_slice(prefix);
-            path_buf[prefix.len()..total].copy_from_slice(cmd_bytes);
+            path_buf[prefix.len()..total].copy_from_slice(cb);
             core::str::from_utf8(&path_buf[..total]).unwrap_or(cmd)
         } else {
             cmd
@@ -104,15 +110,14 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         pid = spawn(cmd, child_argv);
     }
     if pid < 0 {
-        print!("nice: cannot run '");
+        print!("nice: '");
         print!("{}", cmd);
         println!("': No such file or directory");
         return 127;
     }
 
     let mut status = 0i32;
-    let ret = waitpid(pid as i32, &mut status, 0);
-    if ret < 0 {
+    if waitpid(pid as i32, &mut status, 0) < 0 {
         return 1;
     }
     status

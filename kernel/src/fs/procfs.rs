@@ -143,6 +143,15 @@ impl Inode for ProcFsRoot {
         if name == "fsstat" {
             return Ok(Arc::new(ProcFsFile::FsStat));
         }
+        if name == "locks" {
+            return Ok(Arc::new(ProcFsFile::Locks));
+        }
+        if name == "coredump" {
+            return Ok(Arc::new(ProcFsFile::Coredump));
+        }
+        if name == "bootstat" {
+            return Ok(Arc::new(ProcFsFile::BootStat));
+        }
         if name == "self" {
             return Ok(Arc::new(ProcFsSelfLink));
         }
@@ -366,16 +375,37 @@ impl Inode for ProcFsRoot {
                 ino: 29,
             }));
         }
+        if index == 30 {
+            return Ok(Some(DirEntry {
+                name: "locks".to_string(),
+                kind: InodeKind::File,
+                ino: 30,
+            }));
+        }
+        if index == 31 {
+            return Ok(Some(DirEntry {
+                name: "coredump".to_string(),
+                kind: InodeKind::File,
+                ino: 31,
+            }));
+        }
+        if index == 32 {
+            return Ok(Some(DirEntry {
+                name: "bootstat".to_string(),
+                kind: InodeKind::File,
+                ino: 32,
+            }));
+        }
 
         let pids: Vec<u32> = {
             let pt = crate::scheduler::process::PROCESS_TABLE.lock();
             pt.table.keys().copied().collect()
         };
 
-        if index < 30 {
+        if index < 33 {
             return Ok(None);
         }
-        let pid_idx = index - 30;
+        let pid_idx = index - 33;
         if pid_idx < pids.len() {
             let pid = pids[pid_idx];
             return Ok(Some(DirEntry {
@@ -423,6 +453,15 @@ impl Inode for ProcFsPidDir {
         if name == "mounts" {
             return Ok(Arc::new(ProcFsFile::Mounts));
         }
+        if name == "maps" {
+            return Ok(Arc::new(ProcFsFile::PidMaps(self.pid)));
+        }
+        if name == "cwd" {
+            return Ok(Arc::new(ProcFsPidCwdLink { pid: self.pid }));
+        }
+        if name == "fd" {
+            return Ok(Arc::new(ProcFsPidFdDir { pid: self.pid }));
+        }
         Err(KError::NotFound)
     }
 
@@ -434,32 +473,126 @@ impl Inode for ProcFsPidDir {
                 ino: (1000 + self.pid) as u64,
             })),
             1 => Ok(Some(DirEntry {
-                name: "..".to_string(),
-                kind: InodeKind::Dir,
-                ino: 1,
-            })),
-            2 => Ok(Some(DirEntry {
                 name: "status".to_string(),
                 kind: InodeKind::File,
                 ino: (2000 + self.pid) as u64,
             })),
-            3 => Ok(Some(DirEntry {
+            2 => Ok(Some(DirEntry {
                 name: "stat".to_string(),
                 kind: InodeKind::File,
                 ino: (3000 + self.pid) as u64,
             })),
-            4 => Ok(Some(DirEntry {
+            3 => Ok(Some(DirEntry {
                 name: "cmdline".to_string(),
                 kind: InodeKind::File,
                 ino: (4000 + self.pid) as u64,
             })),
-            5 => Ok(Some(DirEntry {
+            4 => Ok(Some(DirEntry {
                 name: "mounts".to_string(),
                 kind: InodeKind::File,
                 ino: (5000 + self.pid) as u64,
             })),
+            5 => Ok(Some(DirEntry {
+                name: "maps".to_string(),
+                kind: InodeKind::File,
+                ino: (6000 + self.pid) as u64,
+            })),
+            6 => Ok(Some(DirEntry {
+                name: "cwd".to_string(),
+                kind: InodeKind::Symlink,
+                ino: (7000 + self.pid) as u64,
+            })),
+            7 => Ok(Some(DirEntry {
+                name: "fd".to_string(),
+                kind: InodeKind::Dir,
+                ino: (8000 + self.pid) as u64,
+            })),
             _ => Ok(None),
         }
+    }
+}
+
+struct ProcFsPidCwdLink {
+    pid: u32,
+}
+
+impl Inode for ProcFsPidCwdLink {
+    fn kind(&self) -> InodeKind {
+        InodeKind::Symlink
+    }
+    fn size(&self) -> u64 {
+        16
+    }
+    fn readlink(&self) -> KResult<String> {
+        crate::scheduler::process::process_cwd(self.pid).ok_or(KError::NotFound)
+    }
+    fn read_at(&self, _off: u64, _buf: &mut [u8]) -> KResult<usize> {
+        Err(KError::InvalidArgument)
+    }
+    fn write_at(&self, _off: u64, _buf: &[u8]) -> KResult<usize> {
+        Err(KError::NotSupported)
+    }
+}
+
+struct ProcFsPidFdDir {
+    pid: u32,
+}
+
+impl Inode for ProcFsPidFdDir {
+    fn kind(&self) -> InodeKind {
+        InodeKind::Dir
+    }
+    fn size(&self) -> u64 {
+        0
+    }
+    fn read_at(&self, _off: u64, _buf: &mut [u8]) -> KResult<usize> {
+        Err(KError::IsADirectory)
+    }
+    fn write_at(&self, _off: u64, _buf: &[u8]) -> KResult<usize> {
+        Err(KError::NotSupported)
+    }
+    fn lookup(&self, name: &str) -> KResult<Arc<dyn Inode>> {
+        let fd: i32 = name.parse().map_err(|_| KError::NotFound)?;
+        let fds = crate::vfs::list_process_fds(self.pid);
+        for (f, target) in fds {
+            if f == fd {
+                return Ok(Arc::new(ProcFsFdLink { target }));
+            }
+        }
+        Err(KError::NotFound)
+    }
+    fn readdir(&self, index: usize) -> KResult<Option<DirEntry>> {
+        let fds = crate::vfs::list_process_fds(self.pid);
+        match fds.get(index) {
+            Some((fd, _)) => Ok(Some(DirEntry {
+                name: alloc::format!("{}", fd),
+                kind: InodeKind::Symlink,
+                ino: (9000 + self.pid * 64 + (*fd as u32)) as u64,
+            })),
+            None => Ok(None),
+        }
+    }
+}
+
+struct ProcFsFdLink {
+    target: String,
+}
+
+impl Inode for ProcFsFdLink {
+    fn kind(&self) -> InodeKind {
+        InodeKind::Symlink
+    }
+    fn size(&self) -> u64 {
+        self.target.len() as u64
+    }
+    fn readlink(&self) -> KResult<String> {
+        Ok(self.target.clone())
+    }
+    fn read_at(&self, _off: u64, _buf: &mut [u8]) -> KResult<usize> {
+        Err(KError::InvalidArgument)
+    }
+    fn write_at(&self, _off: u64, _buf: &[u8]) -> KResult<usize> {
+        Err(KError::NotSupported)
     }
 }
 
@@ -697,6 +830,7 @@ enum ProcFsFile {
     PidStatus(u32),
     PidStat(u32),
     PidCmdline(u32),
+    PidMaps(u32),
     NetSockets,
     NetArp,
     NetDev,
@@ -728,6 +862,9 @@ enum ProcFsFile {
     Swaps,
     Misc,
     FsStat,
+    Locks,
+    Coredump,
+    BootStat,
 }
 
 impl Inode for ProcFsFile {
@@ -883,13 +1020,15 @@ type         : rng\n"
                 let pt = crate::scheduler::process::PROCESS_TABLE.lock();
                 if let Some(proc) = pt.table.get(pid) {
                     alloc::format!(
-                        "Name:\t{}\nPid:\t{}\nPPid:\t{}\nPGid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nState:\t{:?}\nExitCode:\t{}\n",
+                        "Name:\t{}\nPid:\t{}\nPPid:\t{}\nPGid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nNice:\t{}\nUmask:\t{:04o}\nState:\t{:?}\nExitCode:\t{}\n",
                         proc.name,
                         pid,
                         proc.parent_pid.unwrap_or(0),
                         proc.pgid,
                         proc.uid, proc.uid, proc.uid, proc.uid,
                         proc.gid, proc.gid, proc.gid, proc.gid,
+                        proc.nice,
+                        proc.umask,
                         proc.state,
                         proc.exit_code
                     )
@@ -904,14 +1043,17 @@ type         : rng\n"
                         crate::scheduler::process::ProcessState::Running => 'R',
                         crate::scheduler::process::ProcessState::Zombie => 'Z',
                     };
+                    let prio = 20i32 + (proc.nice as i32);
                     alloc::format!(
-                        "{} ({}) {} {} {} {} 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 0 32768 8\n",
+                        "{} ({}) {} {} {} {} 0 -1 0 0 0 0 0 0 0 0 {} {} 1 0 0 32768 8\n",
                         pid,
                         proc.name,
                         st_ch,
                         proc.parent_pid.unwrap_or(0),
                         proc.pgid,
-                        proc.session_id
+                        proc.session_id,
+                        prio,
+                        proc.nice
                     )
                 } else {
                     return Err(KError::NotFound);
@@ -924,6 +1066,39 @@ type         : rng\n"
                 } else {
                     return Err(KError::NotFound);
                 }
+            }
+            ProcFsFile::PidMaps(pid) => {
+                let (name, slot, tid) = {
+                    let pt = crate::scheduler::process::PROCESS_TABLE.lock();
+                    match pt.table.get(pid) {
+                        Some(p) => (p.name.clone(), p.slot, p.main_task),
+                        None => return Err(KError::NotFound),
+                    }
+                };
+                let mut out = alloc::string::String::new();
+                if let Some(s) = slot {
+                    let t_lo = crate::mm::psram_exec::slot_text_exec(s);
+                    let t_hi = t_lo + crate::mm::psram_exec::SLOT_SIZE;
+                    let d_lo = crate::mm::psram_exec::slot_data(s) as u32;
+                    let d_hi = d_lo + crate::mm::psram_exec::SLOT_SIZE;
+                    out.push_str(&alloc::format!(
+                        "{:08x}-{:08x} r-xp 00000000 1f:00 0          {}\n\
+                         {:08x}-{:08x} rw-p 00000000 1f:00 0          [udata:slot{}]\n",
+                        t_lo, t_hi, name, d_lo, d_hi, s.get()
+                    ));
+                } else {
+                    out.push_str(&alloc::format!(
+                        "42000000-42400000 r-xp 00000000 1f:00 0          [kernel:{}]\n",
+                        name
+                    ));
+                }
+                if let Some((s_lo, s_hi)) = crate::scheduler::task_stack_bounds(tid) {
+                    out.push_str(&alloc::format!(
+                        "{:08x}-{:08x} rw-p 00000000 00:00 0          [stack]\n",
+                        s_lo, s_hi
+                    ));
+                }
+                out
             }
             ProcFsFile::NetSockets => {
                 let mut out = alloc::string::String::new();
@@ -1205,6 +1380,32 @@ ble0 16384 1 - Live 0x403aa000\n"
                 }
                 out
             }
+            ProcFsFile::Locks => {
+                let mut out = alloc::string::String::new();
+                for (idx, (ino, excl, owner)) in crate::vfs::list_flocks().iter().enumerate() {
+                    let mode = if *excl { "WRITE" } else { "READ " };
+                    out.push_str(&alloc::format!(
+                        "{}: FLOCK  ADVISORY  {} {} 1f:00:{} 0 EOF\n",
+                        idx + 1,
+                        mode,
+                        owner,
+                        ino
+                    ));
+                }
+                out
+            }
+            ProcFsFile::Coredump => crate::coredump::format_table(),
+            ProcFsFile::BootStat => {
+                let vfs_ms = crate::BOOT_VFS_MS.load(core::sync::atomic::Ordering::Relaxed);
+                let ul_ms = crate::BOOT_USERLAND_MS.load(core::sync::atomic::Ordering::Relaxed);
+                let rdy_ms = crate::BOOT_READY_MS.load(core::sync::atomic::Ordering::Relaxed);
+                alloc::format!(
+                    "kernel_vfs_ms {}\nuserland_deploy_ms {}\nscheduler_ready_ms {}\n",
+                    vfs_ms,
+                    ul_ms.saturating_sub(vfs_ms),
+                    rdy_ms
+                )
+            }
         };
 
         let bytes = content.as_bytes();
@@ -1238,6 +1439,18 @@ ble0 16384 1 - Live 0x403aa000\n"
                     Ok(buf.len())
                 } else {
                     Err(KError::IoError)
+                }
+            }
+            ProcFsFile::Coredump => {
+                if crate::scheduler::process::caller_creds().0 != 0 {
+                    return Err(KError::PermissionDenied);
+                }
+                let s = core::str::from_utf8(buf).map_err(|_| KError::InvalidArgument)?;
+                if s.trim() == "clear" {
+                    crate::coredump::clear()?;
+                    Ok(buf.len())
+                } else {
+                    Err(KError::InvalidArgument)
                 }
             }
             _ => Err(KError::NotSupported),

@@ -14,7 +14,7 @@ pub const WINDOW_ADJUST_THRESHOLD: u32 = INITIAL_WINDOW / 2;
 
 const SSH_SHELL_STACK: usize = 8 * 1024;
 
-const SSH_SHELL_PRIO: u8 = 10;
+const SSH_SHELL_PRIO: u8 = 20;
 
 /// The shell behind one SSH channel.
 ///

@@ -18,8 +18,10 @@ POSIX / Linux From Scratch 13.1 sobre ESP32-S3 NOMMU:
 Ejecutar:  python tools/tests/posix_lfs_tests.py   (o via run_all.py)
 """
 
+import gzip
 import hashlib
 import hmac
+import struct
 import unittest
 from typing import Dict, List, Optional, Tuple
 
@@ -544,6 +546,540 @@ class LittleFsNorImageTests(unittest.TestCase):
         corrupted = bytearray(img)
         corrupted[20] ^= 0x5A
         self.assertIsNone(decode_elfs_image(bytes(corrupted)))
+
+
+# ===========================================================================
+# 7. Build-time ELF32 compaction (`kernel/build.rs::compact_elf`)
+# ===========================================================================
+
+PT_LOAD = 1
+SHT_PROGBITS = 1
+SHT_SYMTAB = 2
+SHT_STRTAB = 3
+SHT_RELA = 4
+SHT_NOBITS = 8
+SHF_ALLOC = 0x2
+
+
+def compact_elf32(d: bytes) -> bytes:
+    phoff = struct.unpack_from("<I", d, 0x1C)[0]
+    shoff = struct.unpack_from("<I", d, 0x20)[0]
+    phentsize = struct.unpack_from("<H", d, 0x2A)[0]
+    phnum = struct.unpack_from("<H", d, 0x2C)[0]
+    shentsize = struct.unpack_from("<H", d, 0x2E)[0]
+    shnum = struct.unpack_from("<H", d, 0x30)[0]
+    shstrndx = struct.unpack_from("<H", d, 0x32)[0]
+
+    loads = []
+    for i in range(phnum):
+        o = phoff + i * phentsize
+        pt, orig_off, vaddr, paddr, filesz, memsz, flags, _ = struct.unpack_from("<8I", d, o)
+        if pt == PT_LOAD and memsz > 0:
+            loads.append((orig_off, vaddr, paddr, filesz, memsz, flags))
+
+    ph_table_off = 52
+    out = bytearray(ph_table_off + len(loads) * 32)
+    out[:52] = d[:52]
+    while len(out) % 4 != 0:
+        out.append(0)
+
+    mapped_loads = []
+    for idx, (orig_off, vaddr, paddr, filesz, memsz, flags) in enumerate(loads):
+        while len(out) % 4 != 0:
+            out.append(0)
+        new_off = len(out)
+        if filesz > 0:
+            out += d[orig_off:orig_off + filesz]
+        mapped_loads.append((vaddr, memsz, new_off, filesz))
+        struct.pack_into(
+            "<8I",
+            out,
+            ph_table_off + idx * 32,
+            PT_LOAD,
+            new_off,
+            vaddr,
+            paddr,
+            filesz,
+            memsz,
+            flags,
+            4,
+        )
+
+    shstrtab = bytearray(b"\x00")
+    kept_shdrs = []
+    if shoff > 0 and shnum > 0 and shstrndx < shnum and shentsize == 40:
+        orig_stro = struct.unpack_from("<I", d, shoff + shstrndx * 40 + 16)[0]
+        for i in range(1, shnum):
+            o = shoff + i * 40
+            nm_idx, sh_type, sh_flags, sh_addr, _, sh_size, _, _, sh_align, sh_entsz = (
+                struct.unpack_from("<10I", d, o)
+            )
+            if (sh_flags & SHF_ALLOC) == 0:
+                continue
+            nm_off = orig_stro + nm_idx
+            nm_end = d.index(0, nm_off)
+            new_nm = len(shstrtab)
+            shstrtab += d[nm_off:nm_end] + b"\x00"
+            if sh_type == SHT_NOBITS:
+                new_sh_off = 0
+            else:
+                new_sh_off = 0
+                for lv, lm, loff, _ in mapped_loads:
+                    if lv <= sh_addr < lv + lm:
+                        new_sh_off = loff + (sh_addr - lv)
+                        break
+            kept_shdrs.append(
+                struct.pack(
+                    "<10I",
+                    new_nm,
+                    sh_type,
+                    sh_flags,
+                    sh_addr,
+                    new_sh_off,
+                    sh_size,
+                    0,
+                    0,
+                    sh_align,
+                    sh_entsz,
+                )
+            )
+
+    shstr_name_off = len(shstrtab)
+    shstrtab += b".shstrtab\x00"
+    shstr_file_off = len(out)
+    shstr_len = len(shstrtab)
+    out += shstrtab
+    while len(out) % 4 != 0:
+        out.append(0)
+
+    new_shoff = len(out)
+    out += b"\x00" * 40
+    for sh in kept_shdrs:
+        out += sh
+    out += struct.pack("<10I", shstr_name_off, SHT_STRTAB, 0, 0, shstr_file_off, shstr_len, 0, 0, 1, 0)
+
+    new_shnum = 1 + len(kept_shdrs) + 1
+    new_shstrndx = new_shnum - 1
+    struct.pack_into("<II", out, 0x1C, ph_table_off, new_shoff)
+    struct.pack_into("<HHHH", out, 0x2A, 32, len(loads), 40, new_shnum)
+    struct.pack_into("<H", out, 0x32, new_shstrndx)
+    return bytes(out)
+
+
+# ===========================================================================
+# 8. Multi-user authorization, parent-dir permissions, umask & nice priority
+# ===========================================================================
+
+def check_dir_write_perm(caller_uid: int, caller_gid: int, dir_uid: int, dir_gid: int, dir_mode: int) -> bool:
+    if caller_uid == 0:
+        return True
+    if caller_uid == dir_uid:
+        bits = (dir_mode >> 6) & 0o7
+    elif caller_gid == dir_gid:
+        bits = (dir_mode >> 3) & 0o7
+    else:
+        bits = dir_mode & 0o7
+    return (bits & 0o3) == 0o3
+
+
+def effective_create_mode(base_mode: int, umask_val: int) -> int:
+    return base_mode & ~(umask_val & 0o777)
+
+
+def nice_to_prio(nice: int) -> int:
+    clamped = max(-20, min(19, nice))
+    return 20 + clamped
+
+
+def can_signal_or_reprioritize(caller_uid: int, target_uid: int, old_nice: int = 0, new_nice: int = 0) -> bool:
+    if caller_uid == 0:
+        return True
+    if caller_uid != target_uid:
+        return False
+    if new_nice < old_nice:
+        return False
+    return True
+
+
+# ===========================================================================
+# 9. Flash `ECDP` 64-byte coredump record (`kernel/src/coredump.rs`)
+# ===========================================================================
+
+COREDUMP_MAGIC = 0x50444345  # "ECDP"
+
+
+def encode_coredump_record(
+    seq: int,
+    uptime_ms: int,
+    pid: int,
+    uid: int,
+    sig: int,
+    cause: int,
+    pc: int,
+    excvaddr: int,
+    sp: int,
+    a2: int,
+    a3: int,
+    exe: str,
+) -> bytes:
+    name = exe.encode("utf-8")[:19].ljust(20, b"\x00")
+    body = struct.pack(
+        "<IIIIHBBI4I20s",
+        COREDUMP_MAGIC,
+        seq,
+        uptime_ms,
+        pid,
+        uid,
+        sig,
+        cause,
+        pc,
+        excvaddr,
+        sp,
+        a2,
+        a3,
+        name,
+    )
+    assert len(body) == 60
+    crc = crc32_ieee(body)
+    return body + struct.pack("<I", crc)
+
+
+def decode_coredump_record(raw: bytes) -> Optional[dict]:
+    if len(raw) != 64:
+        return None
+    magic = struct.unpack_from("<I", raw, 0)[0]
+    if magic != COREDUMP_MAGIC:
+        return None
+    stored_crc = struct.unpack_from("<I", raw, 60)[0]
+    if crc32_ieee(raw[:60]) != stored_crc:
+        return None
+    (
+        _,
+        seq,
+        uptime_ms,
+        pid,
+        uid,
+        sig,
+        cause,
+        pc,
+        excvaddr,
+        sp,
+        a2,
+        a3,
+        name_raw,
+    ) = struct.unpack("<IIIIHBBI4I20s", raw[:60])
+    exe = name_raw.split(b"\x00", 1)[0].decode("utf-8")
+    return {
+        "seq": seq,
+        "uptime_ms": uptime_ms,
+        "pid": pid,
+        "uid": uid,
+        "sig": sig,
+        "cause": cause,
+        "pc": pc,
+        "excvaddr": excvaddr,
+        "sp": sp,
+        "a2": a2,
+        "a3": a3,
+        "exe": exe,
+    }
+
+
+# ===========================================================================
+# 10. GZIP RFC 1952 + RFC 1951 Fixed-Huffman LZ77 encoder (`bin/gzip.rs`)
+# ===========================================================================
+
+LEN_BASE = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59,
+    67, 83, 99, 115, 131, 163, 195, 227, 258,
+]
+LEN_EXTRA = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4,
+    5, 5, 5, 5, 0,
+]
+DIST_BASE = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513,
+    769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+]
+DIST_EXTRA = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10,
+    11, 11, 12, 12, 13, 13,
+]
+
+
+class _BitWriter:
+    def __init__(self) -> None:
+        self.acc = 0
+        self.bits = 0
+        self.out = bytearray()
+
+    def put_bits(self, val: int, n: int) -> None:
+        self.acc |= (val & ((1 << n) - 1)) << self.bits
+        self.bits += n
+        while self.bits >= 8:
+            self.out.append(self.acc & 0xFF)
+            self.acc >>= 8
+            self.bits -= 8
+
+    def put_bits_msb(self, code: int, n: int) -> None:
+        for _ in range(n):
+            bit = (code >> (n - 1)) & 1
+            self.put_bits(bit, 1)
+            code <<= 1
+
+    def align_byte(self) -> None:
+        if self.bits > 0:
+            self.out.append(self.acc & 0xFF)
+            self.acc = 0
+            self.bits = 0
+
+
+def _emit_fixed_lit(bw: _BitWriter, sym: int) -> None:
+    if sym <= 143:
+        bw.put_bits_msb(0x30 + sym, 8)
+    elif sym <= 255:
+        bw.put_bits_msb(0x190 + (sym - 144), 9)
+    elif sym <= 279:
+        bw.put_bits_msb(sym - 256, 7)
+    else:
+        bw.put_bits_msb(0xC0 + (sym - 280), 8)
+
+
+def espresso_gzip_compress(data: bytes) -> bytes:
+    out = bytearray([0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03])
+    bw = _BitWriter()
+    bw.put_bits(1, 1)  # BFINAL = 1
+    bw.put_bits(1, 2)  # BTYPE = 01 (Fixed Huffman)
+    head = [-1] * 256
+    i = 0
+    n = len(data)
+    while i < n:
+        best_len = 0
+        best_dist = 0
+        if i + 3 <= n:
+            h = ((data[i] << 5) ^ (data[i + 1] << 2) ^ data[i + 2]) & 0xFF
+            prev = head[h]
+            head[h] = i
+            if prev >= 0 and i - prev <= 8192:
+                dist = i - prev
+                max_l = min(258, n - i)
+                ml = 0
+                while ml < max_l and data[prev + ml] == data[i + ml]:
+                    ml += 1
+                if ml >= 3:
+                    best_len = ml
+                    best_dist = dist
+        if best_len >= 3:
+            l_idx = max(idx for idx in range(29) if best_len >= LEN_BASE[idx])
+            _emit_fixed_lit(bw, 257 + l_idx)
+            if LEN_EXTRA[l_idx] > 0:
+                bw.put_bits(best_len - LEN_BASE[l_idx], LEN_EXTRA[l_idx])
+            d_idx = max(idx for idx in range(30) if best_dist >= DIST_BASE[idx])
+            bw.put_bits_msb(d_idx, 5)
+            if DIST_EXTRA[d_idx] > 0:
+                bw.put_bits(best_dist - DIST_BASE[d_idx], DIST_EXTRA[d_idx])
+            for k in range(1, best_len):
+                if i + k + 3 <= n:
+                    hk = ((data[i + k] << 5) ^ (data[i + k + 1] << 2) ^ data[i + k + 2]) & 0xFF
+                    head[hk] = i + k
+            i += best_len
+        else:
+            _emit_fixed_lit(bw, data[i])
+            i += 1
+    _emit_fixed_lit(bw, 256)
+    bw.align_byte()
+    out += bw.out
+    out += struct.pack("<II", crc32_ieee(data), n & 0xFFFFFFFF)
+    return bytes(out)
+
+
+# ===========================================================================
+# 11. `/bin/sh` block depth tracking & `awk` field splitting
+# ===========================================================================
+
+def block_depth_delta(line: str) -> int:
+    delta = 0
+    for seg in line.split(";"):
+        t = seg.strip()
+        if not t or t.startswith("#"):
+            continue
+        first = t.split()[0]
+        if first in ("if", "while", "for"):
+            delta += 1
+        elif first in ("fi", "done"):
+            delta -= 1
+    return delta
+
+
+def coalesce_script_blocks(lines: List[str]) -> List[str]:
+    out: List[str] = []
+    acc: List[str] = []
+    depth = 0
+    for raw in lines:
+        t = raw.strip()
+        if not t or t.startswith("#"):
+            continue
+        depth += block_depth_delta(t)
+        if not acc:
+            acc.append(t)
+        else:
+            prev = acc[-1]
+            sep = " " if (prev.endswith("then") or prev.endswith("do") or prev.endswith("else") or prev.endswith(";")) else "; "
+            acc.append(sep + t)
+        if depth <= 0:
+            depth = 0
+            out.append("".join(acc))
+            acc = []
+    if acc:
+        out.append("".join(acc))
+    return out
+
+
+class ElfCompactionTests(unittest.TestCase):
+    def test_compact_elf_sheds_non_alloc_sections_and_keeps_pt_load_and_shf_alloc(self):
+        # Build a synthetic ELF32 with 4 KB padding + .symtab/.strtab/.rela.text overhead
+        ehdr = bytearray(52)
+        ehdr[0:4] = b"\x7fELF"
+        ehdr[4] = 1  # ELFCLASS32
+        ehdr[5] = 1  # ELFDATA2LSB
+        ehdr[6] = 1
+        text_bytes = b"\x36\x41\x00" * 32  # 96 bytes
+        rodata_bytes = b"EspressoOS\x00\x00"  # 12 bytes
+        phoff = 52
+        # Place PT_LOAD #0 at 4096 and PT_LOAD #1 at 8192 (4 KB padded like ld)
+        p0 = struct.pack("<8I", PT_LOAD, 4096, 0x42800000, 0x42800000, len(text_bytes), len(text_bytes), 5, 4096)
+        p1 = struct.pack("<8I", PT_LOAD, 8192, 0x3C300000, 0x3C300000, len(rodata_bytes), len(rodata_bytes) + 64, 6, 4096)
+        raw = bytearray(16384)
+        raw[:52] = ehdr
+        raw[phoff:phoff + 64] = p0 + p1
+        raw[4096:4096 + len(text_bytes)] = text_bytes
+        raw[8192:8192 + len(rodata_bytes)] = rodata_bytes
+
+        shstr = b"\x00.text\x00.rodata\x00.bss\x00.rela.text\x00.symtab\x00.shstrtab\x00"
+        shstr_off = 12288
+        raw[shstr_off:shstr_off + len(shstr)] = shstr
+        shoff = 12400
+        shdrs = [
+            b"\x00" * 40,
+            struct.pack("<10I", 1, SHT_PROGBITS, SHF_ALLOC | 4, 0x42800000, 4096, len(text_bytes), 0, 0, 4, 0),
+            struct.pack("<10I", 7, SHT_PROGBITS, SHF_ALLOC, 0x3C300000, 8192, len(rodata_bytes), 0, 0, 4, 0),
+            struct.pack("<10I", 15, SHT_NOBITS, SHF_ALLOC | 1, 0x3C30000C, 8204, 64, 0, 0, 4, 0),
+            struct.pack("<10I", 20, SHT_RELA, 0, 0, 9000, 1200, 0, 0, 4, 12),
+            struct.pack("<10I", 31, SHT_SYMTAB, 0, 0, 10200, 1800, 0, 0, 4, 16),
+            struct.pack("<10I", 39, SHT_STRTAB, 0, 0, shstr_off, len(shstr), 0, 0, 1, 0),
+        ]
+        for idx, sh in enumerate(shdrs):
+            raw[shoff + idx * 40:shoff + (idx + 1) * 40] = sh
+        struct.pack_into("<II", raw, 0x1C, phoff, shoff)
+        struct.pack_into("<HHHH", raw, 0x2A, 32, 2, 40, len(shdrs))
+        struct.pack_into("<H", raw, 0x32, len(shdrs) - 1)
+
+        compacted = compact_elf32(bytes(raw))
+        self.assertLess(len(compacted), 600)
+        self.assertEqual(compacted[:4], b"\x7fELF")
+        c_phoff, c_shoff = struct.unpack_from("<II", compacted, 0x1C)
+        _, c_phnum, _, c_shnum = struct.unpack_from("<HHHH", compacted, 0x2A)
+        self.assertEqual(c_phnum, 2)
+        # Null + .text + .rodata + .bss + .shstrtab = 5 section headers (non-alloc stripped)
+        self.assertEqual(c_shnum, 5)
+        _, off0, _, _, fsz0, _, _, _ = struct.unpack_from("<8I", compacted, c_phoff)
+        _, off1, _, _, fsz1, _, _, _ = struct.unpack_from("<8I", compacted, c_phoff + 32)
+        self.assertEqual(compacted[off0:off0 + fsz0], text_bytes)
+        self.assertEqual(compacted[off1:off1 + fsz1], rodata_bytes)
+        self.assertGreater(c_shoff, off1)
+
+
+class MultiUserSecurityAndPriorityTests(unittest.TestCase):
+    def test_parent_dir_write_guard_and_umask(self):
+        # /etc owned by root:root with mode 0755 -> uid 1000 cannot create/unlink/rename
+        self.assertFalse(check_dir_write_perm(1000, 1000, 0, 0, 0o755))
+        self.assertTrue(check_dir_write_perm(0, 0, 0, 0, 0o755))
+        # /tmp with mode 0777 -> uid 1000 can write
+        self.assertTrue(check_dir_write_perm(1000, 1000, 0, 0, 0o777))
+        # /home/alice owned by 1000:1000 mode 0750 -> alice ok, bob (1001) denied
+        self.assertTrue(check_dir_write_perm(1000, 1000, 1000, 1000, 0o750))
+        self.assertFalse(check_dir_write_perm(1001, 1001, 1000, 1000, 0o750))
+        # umask 022 turns 0666 -> 0644 and 0777 -> 0755; umask 077 turns 0666 -> 0600
+        self.assertEqual(effective_create_mode(0o666, 0o022), 0o644)
+        self.assertEqual(effective_create_mode(0o777, 0o022), 0o755)
+        self.assertEqual(effective_create_mode(0o666, 0o077), 0o600)
+
+    def test_nice_priority_mapping_and_uid_authorization(self):
+        self.assertEqual(nice_to_prio(0), 20)
+        self.assertEqual(nice_to_prio(-19), 1)
+        self.assertEqual(nice_to_prio(-20), 0)
+        self.assertEqual(nice_to_prio(19), 39)
+        # Non-root cannot signal/renice other UIDs or lower nice value (raise priority)
+        self.assertFalse(can_signal_or_reprioritize(1000, 0))
+        self.assertTrue(can_signal_or_reprioritize(1000, 1000, old_nice=0, new_nice=5))
+        self.assertFalse(can_signal_or_reprioritize(1000, 1000, old_nice=5, new_nice=0))
+        self.assertTrue(can_signal_or_reprioritize(0, 1000, old_nice=5, new_nice=-10))
+
+
+class CoredumpRecordTests(unittest.TestCase):
+    def test_ecdp_record_crc32_roundtrip_and_corruption_rejection(self):
+        raw = encode_coredump_record(
+            seq=3,
+            uptime_ms=18420,
+            pid=42,
+            uid=1000,
+            sig=11,
+            cause=28,
+            pc=0x42801234,
+            excvaddr=0x00000000,
+            sp=0x3FC97E00,
+            a2=1,
+            a3=2,
+            exe="/bin/crashdemo",
+        )
+        self.assertEqual(len(raw), 64)
+        rec = decode_coredump_record(raw)
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["seq"], 3)
+        self.assertEqual(rec["pid"], 42)
+        self.assertEqual(rec["uid"], 1000)
+        self.assertEqual(rec["sig"], 11)
+        self.assertEqual(rec["pc"], 0x42801234)
+        self.assertEqual(rec["exe"], "/bin/crashdemo")
+
+        tampered = bytearray(raw)
+        tampered[21] ^= 0xFF
+        self.assertIsNone(decode_coredump_record(bytes(tampered)))
+
+
+class GzipDeflateCompatibilityTests(unittest.TestCase):
+    def test_espresso_gzip_decompresses_with_standard_python_gzip(self):
+        sample = (
+            b"EspressoOS LFS 13.1-systemd on ESP32-S3-WROOM-1-N16R8!\n" * 12
+            + b"0123456789abcdef" * 8
+        )
+        gz = espresso_gzip_compress(sample)
+        self.assertLess(len(gz), len(sample) // 2)
+        decompressed = gzip.decompress(gz)
+        self.assertEqual(decompressed, sample)
+
+
+class ShellControlFlowTests(unittest.TestCase):
+    def test_multiline_if_for_while_coalescing(self):
+        script = [
+            "# Sample LFS boot snippet",
+            "if [ -d /etc ]",
+            "then",
+            "  for u in root alice; do",
+            "    echo $u",
+            "  done",
+            "else",
+            "  echo missing",
+            "fi",
+            "echo ready",
+        ]
+        blocks = coalesce_script_blocks(script)
+        self.assertEqual(len(blocks), 2)
+        self.assertEqual(
+            blocks[0],
+            "if [ -d /etc ]; then for u in root alice; do echo $u; done; else echo missing; fi",
+        )
+        self.assertEqual(blocks[1], "echo ready")
 
 
 if __name__ == "__main__":

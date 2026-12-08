@@ -133,7 +133,7 @@ pub fn end_redirect(saved: Option<vfs::Fd>) {
 /// Priority the scheduler ignores -- `next_ready` only looks at affinity, and
 /// `Task::priority` has no readers. Matches sys_spawn so the two agree if it ever
 /// grows any.
-const EXEC_PRIO: u8 = 10;
+const EXEC_PRIO: u8 = 20;
 
 /// Runs a program from `/bin` (or a path, if the name has a slash) and waits.
 fn try_exec(name: &str, args: &[&str]) -> i32 {

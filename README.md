@@ -11,7 +11,7 @@
 
 **EspressoOS** is a Unix-like operating system written from scratch in `no_std` Rust for the **ESP32-S3-WROOM-1-N16R8** development board (Xtensa LX7 dual-core, 16 MB external flash, and 8 MB Octal PSRAM).
 
-It operates under the Unix philosophy ("everything is a file"): preemptive multitasking with a handwritten Xtensa context switch, a Virtual File System (VFS) with `/dev`, `/proc`, `/sys`, `/run`, `/tmp`, and `/mnt/lfs` mount points, kernel device drivers reached through a unified `ioctl` pattern, an extended 48-call syscall ABI (`0..=47`), **ELF userland binaries executing from PSRAM** (relocated at load time to bypass LLVM's lack of PIC support for Xtensa), a Wi-Fi and TCP/IP stack (`esp-wifi` + `smoltcp`), an **SSH-2.0 server**, a BLE advertiser, declarative Micro-Systemd service supervision (`/bin/init` + `/bin/systemctl`), and interactive shells accessible over both serial console and SSH.
+It operates under the Unix philosophy ("everything is a file"): preemptive multitasking with a handwritten Xtensa context switch, a Virtual File System (VFS) with `/dev`, `/proc`, `/sys`, `/run`, `/tmp`, and `/mnt/lfs` mount points, kernel device drivers reached through a unified `ioctl` pattern, an extended 50-call syscall ABI (`0..=49`), **ELF userland binaries executing from PSRAM** (relocated at load time to bypass LLVM's lack of PIC support for Xtensa and compacted at build time), a Wi-Fi and TCP/IP stack (`esp-wifi` + `smoltcp`), an **SSH-2.0 server**, a BLE advertiser, declarative Micro-Systemd service supervision (`/bin/init` + `/bin/systemctl` + `journalctl`/`coredumpctl`), and interactive shells accessible over both serial console and SSH.
 
 All runtime output and shells are in **English**, identifying the system as **EspressoOS** (SSH ident `SSH-2.0-EspressoOS_0.1`, BLE advertising name `EspressoOS`).
 
@@ -68,7 +68,7 @@ EspressoOS boots and executes on physical ESP32-S3 hardware. The system acquires
 - **Kernel Boot**: HAL initialization, 128 KB SRAM internal heap, VFS mounts (`/` EspFs on flash, `/tmp` and `/run` ramfs in RAM, `/mnt/lfs` LittleFs on NOR flash, `/dev` devfs, `/proc` procfs, `/sys` sysfs), and Linux From Scratch (LFS 13.1) FHS symlinks (`/var/run -> /run`, `/var/lock -> /run/lock`, `/etc/mtab -> /proc/self/mounts`).
 - **PSRAM Execution (PSRAM-Exec)**: 8 MB PSRAM carve-up with 1 MB reserved for code execution on the instruction bus (`0x42800000`). Boot selftest verifies instruction execution in PSRAM returning code 42.
 - **Preemptive Multitasking & Deterministic Scheduling**: Scheduler driven by SYSTIMER at 100 Hz, 50 ms quantum, and Model B in-ISR context switching. By default, the scheduler operates on Core 0 (ProCpu), ensuring deterministic, jitter-free timing for `esp-wifi` MAC/PHY interrupts and avoiding cross-core bus contention. Opt-in dual-core SMP dispatching is available via `--features smp`. Automatic reparenting of orphan processes to PID 1 (`init-sup`) and non-blocking zombie reaping with `waitpid` (`WNOHANG`), preventing PSRAM-Exec slot leaks.
-- **Dynamic Userland ELFs**: Suite of **178 ELF binaries** executing from PSRAM with `argv` support, 32-slot pool, and load-time relocation without requiring Position Independent Code (PIC).
+- **Dynamic Userland ELFs**: Suite of **210 ELF binaries** (plus canonical `/bin` symlinks `[`, `gunzip`, `zcat`, `lastb`, `egrep`, `fgrep`) executing from PSRAM with `argv` support, 32-slot pool, build-time `PT_LOAD` + `SHF_ALLOC` ELF compaction (`51.69%` of the 4 MB `factory` partition), and load-time relocation without requiring Position Independent Code (PIC).
 - **Wi-Fi + TCP/IP Stack**: Station (STA) mode, DHCP client, and active TCP/IP stack (`smoltcp`). Runtime Wi-Fi scan, connect, and disconnect. Credential persistence in flash NVS sector 0 (`0x0000_9000`).
 - **Hardened SSH-2.0 Server**: Server supporting curve25519-sha256, ssh-ed25519, and chacha20-poly1305@openssh.com.
   - **Persistent Host Key**: Unique Ed25519 host key generated via hardware TRNG on first boot and persisted to NVS flash sector 1 (`0x0000_A000`, `ESHK` format).
@@ -76,7 +76,8 @@ EspressoOS boots and executes on physical ESP32-S3 hardware. The system acquires
   - **Connection Resilience**: 60s authentication deadline, 300s session idle timeout, and clean TCP socket teardown on remote FIN/RST (`CloseWait`).
 - **`passwd` Command & Dedicated KDF**: Userland application `/bin/passwd` creates or updates `/etc/passwd` in persistent flash storage (EspFs) using a formal Key Derivation Function: **PBKDF2-HMAC-SHA256 (RFC 8018)** with 1,000 iterations and a 16-byte hardware TRNG salt (`$pbkdf2-sha256$i=1000$<salt-hex>$<hash-hex>`), with constant-time verification (`ct_eq`) and backward compatibility for legacy hashes.
 - **Persistent EspFs & LittleFs Filesystems & VFS**: Log-structured `EspFs` on `/` (7.8 MB NOR flash) and hierarchical `LittleFs` auto-mounted on `/mnt/lfs` (60 KB NOR flash @ `0x0001_1000`, `ELFS` header + IEEE CRC32), both verified surviving physical hardware reboots (`RTC_SW_SYS_RST`) with symlinks, POSIX DAC modes, atomic rename, `chroot` root confinement, and advisory `flock`.
-- **Micro-Systemd Supervision (`/bin/init` & `/bin/systemctl`)**: Declarative `.service` unit parsing under `/etc/services.d/` with Kahn DAG topological startup ordering, `Type=simple|oneshot` lifecycle management, exponential restart backoff, and live runtime control over `/run/init.ctl`.
+- **Micro-Systemd Supervision (`/bin/init` & `/bin/systemctl`)**: Declarative `.service` unit parsing under `/etc/services.d/` with Kahn DAG topological startup ordering, `systemd-tmpfiles --create` boot initialization, `Type=simple|oneshot` lifecycle management, exponential restart backoff, live runtime control over `/run/init.ctl`, and companion observability utilities (`journalctl`, `hostnamectl`, `timedatectl`, `localectl`, `systemd-analyze`, `coredumpctl`).
+- **Persistent Userland Fault Coredumps (`ECDP`)**: Non-fatal userland CPU exceptions inside PSRAM-Exec `ITEXT` capture 64-byte CRC32-protected `ECDP` crash records into the NOR `coredump` partition (`0x00FF_0000`, exposed via `/proc/coredump` and `/bin/coredumpctl`) and terminate only the faulting process (`128 + sig`) without panicking the kernel.
 - **Hardware Cryptography & TRNG**: Drivers `/dev/sha0` exposing the hardware SHA-256 accelerator, and `/dev/random` + `/dev/urandom` streaming entropy from the on-chip True Random Number Generator.
 - **Power Management & Reboot**: Driver `/dev/power` with working software reboot.
 - **BLE Advertising**: Beacon advertisement as `EspressoOS` via `/bin/ble`.
@@ -106,7 +107,7 @@ EspressoOS boots and executes on physical ESP32-S3 hardware. The system acquires
 
 ## 3. Architecture by Subsystem
 
-Module tree declared in `kernel/src/main.rs`: `arch`, `drivers`, `fs`, `klog`, `mm`, `ota`, `prelude`, `scheduler`, `session`, `shell`, `syscall`, `vfs`, `wifi_credentials`.
+Module tree declared in `kernel/src/main.rs`: `arch`, `coredump`, `drivers`, `fs`, `klog`, `mm`, `ota`, `prelude`, `scheduler`, `session`, `shell`, `syscall`, `vfs`, `wifi_credentials`.
 
 ### 3.1 Boot Sequence
 
@@ -121,8 +122,8 @@ Entry point located in `kernel/src/main.rs` (`#[esp_hal::main] fn main() -> !`):
    - Mount root `/` from NOR flash (`EspFs::mount()`). Falls back to `ramfs` if EspFs is unformatted or corrupt.
    - Mount `/tmp` (ramfs, `0o1777`), `/run` (ramfs), `/proc` (procfs), `/sys` (sysfs), `/mnt` (ramfs), and `/mnt/lfs` (`LittleFs` on NOR flash).
 6. **PID 0 File Descriptor Table**: Seed `/dev/console` for standard streams (fd 0, 1, 2).
-7. **Userland Deployment**: `install_userland()` inspects all 178 embedded binaries and deploys or updates `/bin/*` on EspFs.
-8. **System Files Setup**: `init_etc_files()` seeds `/etc/rc`, canonical LFS 13.1 configuration files (`/etc/nsswitch.conf`, `/etc/locale.conf`, `/etc/inputrc`, `/etc/services.conf`), declarative `.service` units under `/etc/services.d/`, and FHS symlinks (`/var/run -> /run`, `/var/lock -> /run/lock`, `/etc/mtab -> /proc/self/mounts`). If `/etc/passwd` exists, the kernel logs a warning noting custom SSH credentials are active.
+7. **Userland Deployment**: `install_userland()` inspects all 210 compacted embedded binaries, deploys or updates `/bin/*` on EspFs, and creates canonical `/bin` symlinks (`[`, `gunzip`, `zcat`, `lastb`, `egrep`, `fgrep`).
+8. **System Files & CoreDump Setup**: `coredump::init()` scans `0x00FF_0000` for persisted `ECDP` fault records, and `init_etc_files()` seeds `/etc/rc`, canonical LFS 13.1 configuration files (`/etc/nsswitch.conf`, `/etc/locale.conf`, `/etc/inputrc`, `/etc/services.conf`, `/etc/adjtime`, `/etc/timezone`, `/etc/protocols`, `/etc/services`, `/etc/tmpfiles.d/tmp.conf`), declarative `.service` units under `/etc/services.d/`, and FHS symlinks (`/var/run -> /run`, `/var/lock -> /run/lock`, `/etc/mtab -> /proc/self/mounts`). If `/etc/passwd` exists, the kernel logs a warning noting custom SSH credentials are active.
 9. **I2C and SPI Init**: Initialize `I2C0` and `SPI2`.
 10. **Scheduler & Supervisor Bring-up**: Task creation:
     - `idle` (TID 0): System idle task.
@@ -167,7 +168,7 @@ Memory layout defined in `kernel/src/prelude.rs` (`layout`).
   - Preemption: SYSTIMER generates 100 Hz ticks (10 ms). Quantum is set to 5 ticks (50 ms).
   - Context Switch (Model B): ISR frame dispatcher modifies the saved register frame (`save_frame`) in-place, swapping current and next task frame pointers.
 - **Process Management** (`kernel/src/scheduler/process.rs`):
-  - `Process` structure holds `pid`, `parent_pid`, `pgid`, `session_id`, `uid`, `gid`, `main_task`, state, working directory `cwd`, chroot root `root_dir`, file descriptor table (`FdTable`), signal handlers, and assigned PSRAM slot.
+  - `Process` structure holds `pid`, `parent_pid`, `pgid`, `session_id`, `uid`, `gid`, `umask` (default `0o022`), `nice` (`-20..=19`, default `0` mapped to scheduler priority `20`), `main_task`, state, working directory `cwd`, chroot root `root_dir`, file descriptor table (`FdTable`), signal handlers, and assigned PSRAM slot.
   - Reaping releases file descriptors, advisory `flock` entries, and returns the PSRAM slot to the pool. Orphaned processes are swept by `reap_orphans()`.
 - **Signal Handling & TTY Job Control**:
   - Internal signal support for `SIGINT` (2), `SIGKILL` (9), `SIGTERM` (15), `SIGCONT` (18), and `SIGTSTP` (20), including negative-PID process group delivery (`kill(-pgid, sig)`) and foreground TTY group routing via `tcsetpgrp`.
@@ -177,7 +178,7 @@ Memory layout defined in `kernel/src/prelude.rs` (`layout`).
 
 ### 3.4 Syscall ABI (Full Table)
 
-The system call ABI spans 48 syscalls (`0..=47` in `kernel/src/syscall/table.rs`, preserving backward compatibility across `0..=29`). Userland invokes the trap through a 6-register `#[unsafe(naked)] extern "C"` Windowed-ABI trampoline (`sys5`: `entry a1, 32; syscall; retw.n`), passing the syscall number in `a2`, up to five register arguments in `a3..a7` (with zero stack-passed arguments to prevent `a7` frame-pointer clobbers under `-C force-frame-pointers`), and returning the result in `a2`.
+The system call ABI spans 50 syscalls (`0..=49` in `kernel/src/syscall/table.rs`, preserving backward compatibility across `0..=47`). Userland invokes the trap through a 6-register `#[unsafe(naked)] extern "C"` Windowed-ABI trampoline (`sys5`: `entry a1, 32; syscall; retw.n`), passing the syscall number in `a2`, up to five register arguments in `a3..a7` (with zero stack-passed arguments to prevent `a7` frame-pointer clobbers under `-C force-frame-pointers`), and returning the result in `a2`.
 
 | Number | Syscall | Description |
 | :--- | :--- | :--- |
@@ -229,12 +230,14 @@ The system call ABI spans 48 syscalls (`0..=47` in `kernel/src/syscall/table.rs`
 | 45 | `Tcsetpgrp` | Set foreground process group ID on the active TTY session |
 | 46 | `Getuid` | Query packed `(gid << 16) \| uid` credentials |
 | 47 | `Setuid` | Set process `uid` and `gid` credentials |
+| 48 | `Priority` | Query (`op=0`) or set (`op=1`) process `nice` priority (`-20..=19` ↔ scheduler `1..=40`; non-root restricted to own UID and non-decreasing nice) |
+| 49 | `Umask` | Atomically set and return per-process file creation mode mask (`0o777`) |
 
 ---
 
 ### 3.5 Virtual File System (VFS), /dev, /proc, /sys, Pipes & Sockets
 
-- **Core VFS Architecture** (`kernel/src/vfs/`): Represented by the `Inode` trait with 32-byte POSIX `StatMeta` (`mode`, `uid`, `gid`, `size`, `ino`, `nlink`, `kind`, `mtime`), cross-mount symlink resolution (`MAX_SYMLINKS = 8` loop detection), `chroot`-confined path normalization (`normalize_rooted`), sticky-bit (`0o1000`) unlink protection on shared directories, and advisory file locking (`flock`). Open flags include `RDONLY` (0x1), `WRONLY` (0x2), `RDWR` (0x3), `CREATE` (0x100), `APPEND` (0x200), `TRUNC` (0x400), and `EXCL` (0x800). Per-process file descriptor table supports up to 64 open files per process.
+- **Core VFS Architecture** (`kernel/src/vfs/`): Represented by the `Inode` trait with 32-byte POSIX `StatMeta` (`mode`, `uid`, `gid`, `size`, `ino`, `nlink`, `kind`, `mtime`), cross-mount symlink resolution (`MAX_SYMLINKS = 8` loop detection), `chroot`-confined path normalization (`normalize_rooted`), parent-directory `w+x` (`0o3`) write authorization for non-root callers (`create`, `symlink`, `unlink`, `rename`), caller `umask` and `(uid, gid)` ownership assignment on new entries, sticky-bit (`0o1000`) unlink protection on shared directories, and advisory file locking (`flock`). Open flags include `RDONLY` (0x1), `WRONLY` (0x2), `RDWR` (0x3), `CREATE` (0x100), `APPEND` (0x200), `TRUNC` (0x400), and `EXCL` (0x800). Per-process file descriptor table supports up to 64 open files per process.
 - **DevFs Nodes (`/dev`)**:
   - `/dev/null`, `/dev/zero`: Null and zero generators.
   - `/dev/console`, `/dev/tty`, `/dev/ttyS0`: Interactive console (UART or SSH session).
@@ -261,8 +264,8 @@ The system call ABI spans 48 syscalls (`0..=47` in `kernel/src/syscall/table.rs`
   - `/proc/interrupts`: CPU interrupt lines, vectors, and scheduler tick counters.
   - `/proc/partitions`: Flash partition table matching hardware memory layout.
   - `/proc/crypto`: Hardware accelerators and cryptographic cipher engines.
-  - `/proc/dmesg`, `/proc/diskstats`, `/proc/fsstat`: Live kernel circular log (`klog`), NOR flash read/write/erase counters, and live per-mount `FileSystem::stat()` capacity/usage telemetry consumed by `/bin/df`.
-  - `/proc/mounts`, `/proc/self`, `/proc/<pid>/{status,stat,cmdline,cwd,mounts,fd}`: Active mount table (mapping `/dev/flash0` on `/` and `/dev/flash1` on `/mnt/lfs`), dynamic caller symlink, and per-process hierarchy/credential metrics.
+  - `/proc/dmesg`, `/proc/diskstats`, `/proc/fsstat`, `/proc/locks`, `/proc/coredump`, `/proc/bootstat`: Live kernel circular log (`klog`), NOR flash read/write/erase counters, live per-mount `FileSystem::stat()` capacity/usage telemetry consumed by `/bin/df`, active advisory `flock` table, persistent `ECDP` userland fault coredump table (root `write "clear"` erases `0x00FF_0000`), and kernel boot milestone timestamps (`vfs_ms`, `userland_ms`, `ready_ms`).
+  - `/proc/mounts`, `/proc/self`, `/proc/<pid>/{status,stat,cmdline,cwd,mounts,fd,maps}`: Active mount table (mapping `/dev/flash0` on `/` and `/dev/flash1` on `/mnt/lfs`), dynamic caller symlink, per-process hierarchy/credential/`Nice`/`Umask` metrics, open FD symlinks (`/proc/<pid>/fd/<n>`), and live PSRAM-Exec `ITEXT`/`UDATA`/`[stack]` memory mappings.
 - **SysFs Synthesized Files (`/sys`)**:
   - `/sys/kernel`: Kernel identification and version string.
   - `/sys/smp`: Multiprocessing status.
@@ -287,7 +290,7 @@ Data-carrying drivers follow a unified architecture pattern: `open("/dev/<node>"
 | `spi0` | GPIO12 (MOSI), GPIO11 (MISO), GPIO13 (CLK) | `SPI_TRANSFER` (0). `SpiReq` struct (max 64 bytes buffer). | Functional |
 | `sha0` | Hardware SHA engine | `SHA256_CMD` (0). `ShaReq` struct (max 512 bytes input, 32 bytes output). | Hardware-Verified |
 | `power` | LPWR Controller | `POWER_DEEP_SLEEP` (1), `POWER_REBOOT` (2). ioctl 0 (former `POWER_SLEEP`) now returns `NotSupported` -- see Known Issues. | Reboot Functional |
-| `passwd` | — (crypto only) | `SET_PASSWORD_CMD` (0). `PasswdReq` struct (max 64 bytes user, 128 bytes password); derives key via PBKDF2-HMAC-SHA256 (RFC 8018, 1000 iterations, 16-byte TRNG salt) before writing `/etc/passwd`. | Functional |
+| `passwd` | — (crypto only) | `SET_PASSWORD_CMD` (0, `uid == 0`) & `VERIFY_PASSWORD_CMD` (1). `PasswdReq` struct (max 64 bytes user, 128 bytes password); derives or verifies key in constant time via PBKDF2-HMAC-SHA256 (RFC 8018, 1000 iterations, 16-byte TRNG salt) against `/etc/passwd`. | Functional |
 | `wlan0` | `esp-wifi` STA | `WLAN_NOP` (0), `WLAN_CONNECT` (1), `WLAN_DISCONNECT` (2), `WLAN_SCAN` (3). | Hardware-Verified |
 | `ble0` | `esp-wifi` BLE | `BLE_ADVERTISE` (0). Queues atomic advertising request. | Hardware-Verified |
 | `gpio` | GPIO Matrix (pins 0..48) | `GPIO_IOC_CONFIGURE` (0x4701), `GPIO_IOC_WRITE` (0x4702), `GPIO_IOC_READ` (0x4703), `GPIO_IOC_TOGGLE` (0x4704). Also accepts text commands on write. | Hardware-Verified |
@@ -348,18 +351,18 @@ The system integrates identity management and user authentication for the SSH se
 ### 3.8 Userland, ELF Loader & /bin/sh Shell
 
 - **Userland Compilation**: Located in `userland/`. Compiled as an independent workspace with linker scripts generated by `kernel/build.rs`.
-- **Load-Time Relocation**: Xtensa LLVM backend lacks PIC/PIE support. EspressoOS compiles binaries as static executables and extracts `R_XTENSA_32` data relocations via `ld --emit-relocs`. `build.rs` appends a fixup table trailer to each ELF. On `spawn`, the loader (`kernel/src/fs/elf.rs`) copies the binary into a free PSRAM slot and patches data literal pointers without altering CPU instruction bytes.
+- **Load-Time Relocation & Build-Time ELF Compaction**: Xtensa LLVM backend lacks PIC/PIE support. EspressoOS compiles binaries as static executables and extracts `R_XTENSA_32` data relocations via `ld --emit-relocs`. After extracting relocations, `kernel/build.rs::compact_elf()` repacks each image into `Elf32Header` + tightly packed `PT_LOAD` segments + compact `SHF_ALLOC` section headers (`.text`, `.rodata`, `.data`, `.bss`, `.shstrtab`) before appending the `ESPF` fixup trailer — eliminating ~69% of non-loadable `.symtab`/`.strtab`/`.rela.*`/4 KB alignment bytes while preserving full `readelf -a` and `size` compatibility. On `spawn`, the loader (`kernel/src/fs/elf.rs`) copies the binary into a free PSRAM slot and patches data literal pointers without altering CPU instruction bytes.
 - **Process Lifecycle & Reaping**:
   - When an exited process has live child processes, they are automatically reparented to `PID 1` (`init-sup`).
   - `sys_wait` (`syscall 7`) implements `WNOHANG`, exposed via `libc::waitpid(pid, status, options)`.
   - `/bin/sh` non-blockingly reaps background jobs (`&`) before displaying each interactive prompt, eliminating zombie accumulation and PSRAM slot leaks.
-- **`libc` Library** (`userland/libc/`): Provides entry `_start`, panic handler, 32 KB non-reclaiming bump allocator, 6-register `#[unsafe(naked)]` Xtensa Windowed-ABI `syscall` trampoline (`sys5`), and typed wrappers for all 48 syscalls (`0..=47`).
+- **`libc` Library** (`userland/libc/`): Provides entry `_start`, panic handler, 32 KB non-reclaiming bump allocator, 6-register `#[unsafe(naked)]` Xtensa Windowed-ABI `syscall` trampoline (`sys5`), and typed wrappers for all 50 syscalls (`0..=49`, including `getpriority`, `setpriority`, `umask`, `set_user_password`, and `verify_user_password`).
 - **Userland Shell (`/bin/sh`)**:
   - Interactive POSIX-oriented shell located at `/bin/sh` (`-c` batch command mode supported) with `O(1)` single-byte end-of-line echo (`pos == len`) coupled with full-duplex `UART0` RX FIFO draining and `rxfifo_ovf` hardware recovery so multi-command bursts pasted at 115200 baud never overflow or drop characters.
-  - Supports multi-stage pipelines (`|`), input/output/stderr redirection (`<`, `>`, `>>`, `2>`, `2>&1`), conditional command chaining (`;`, `&&`, `||`), variable expansion (`$VAR`, `${VAR}`, `$?`, `$$`), persistent history (`/root/.sh_history`), foreground TTY process-group job control (`setpgid` + `tcsetpgrp` for `Ctrl+C`/`Ctrl+Z`), background execution (`&`), and quote parsing.
-  - Built-in commands: `cd`, `pwd`, `export`, `unset`, `source` (`.`), `history`, `jobs`, `fg`, `bg`, `clear`, `sudo` (no-op prefix), `exit`, `help`.
+  - Supports multi-stage pipelines (`|`), input/output/stderr redirection (`<`, `>`, `>>`, `2>`, `2>&1`), conditional command chaining (`;`, `&&`, `||`), structured POSIX control-flow blocks (`if/then/[else/]fi`, `while/do/done`, `for VAR in ...; do ...; done` in both interactive one-liners and multi-line sourced/script files), variable expansion (`$VAR`, `${VAR}`, `$?`, `$$`), persistent history (`/root/.sh_history`), foreground TTY process-group job control (`setpgid` + `tcsetpgrp` for `Ctrl+C`/`Ctrl+Z`), background execution (`&`), and quote parsing.
+  - Built-in commands: `cd`, `pwd`, `export`, `unset`, `umask`, `source` (`.`), `history`, `jobs`, `fg`, `bg`, `clear`, `sudo` (no-op prefix), `exit`, `help`.
 - **Micro-Systemd Service Supervisor (`/bin/init`, `/bin/systemctl`, `/bin/service`)**:
-  - PID 1 (`/bin/init`) executes `/etc/rc`, parses declarative INI unit files under `/etc/services.d/*.service`, computes Kahn DAG topological startup order (`After=`, `Requires=`) with deterministic cycle breaking, supervises `Type=simple|oneshot` daemons with `Restart=no|always|on-failure` exponential backoff and `/var/log/<unit>.log` output capture, publishes live unit states to `/run/systemd/units.state`, and handles runtime lifecycle requests (`start`, `stop`, `restart`, `reload`, `enable`, `disable`) over `/run/init.ctl`.
+  - PID 1 (`/bin/init`) runs `/bin/systemd-tmpfiles --create` and `/etc/rc`, parses declarative INI unit files under `/etc/services.d/*.service`, computes Kahn DAG topological startup order (`After=`, `Requires=`) with deterministic cycle breaking, records per-unit startup latencies to `/run/systemd/boot.blame`, supervises `Type=simple|oneshot` daemons with `Restart=no|always|on-failure` exponential backoff and `/var/log/<unit>.log` output capture, publishes live unit states to `/run/systemd/units.state`, and handles runtime lifecycle requests (`start`, `stop`, `restart`, `reload`, `enable`, `disable`) over `/run/init.ctl`.
 
 ---
 
@@ -409,7 +412,7 @@ cargo run --release
 espflash flash --port COM4 target/xtensa-esp32s3-none-elf/release/kernel
 ```
 
-`kernel/build.rs` automatically compiles all 178 userland binaries, generates relocation fixup tables, and embeds them into the kernel image.
+`kernel/build.rs` automatically compiles all 210 userland binaries, extracts relocation fixup tables, compacts non-loadable ELF metadata (`compact_elf`), and embeds them into the kernel image.
 
 ### 4.4 Feature Gates & Build Configurations
 
@@ -426,7 +429,7 @@ The following feature flags are available in `kernel/Cargo.toml`:
 #### Compiling with Custom Profiles:
 
 ```bash
-# Standard Production Build (Single-core ProCpu determinism, baseline memory protection, 178 ELFs):
+# Standard Production Build (Single-core ProCpu determinism, baseline memory protection, 210 ELFs):
 cargo run --release
 
 # Dual-Core SMP Multiprocessing:
@@ -452,7 +455,7 @@ cargo run --release --features "smp pms"
 ========================================
 [kernel] flash: 16 MB usable
 [kernel] / mounted on flash (espfs)
-[kernel] userland: 178 binaries installed/updated in EspFs
+[kernel] userland: 210 binaries installed/updated in EspFs
 [net] connecting to SSID '...'
 [net] associated with AP; negotiating DHCP...
 [net] IP = 192.168.2.146
@@ -466,18 +469,18 @@ EspressoOS:~$
 
 ## 5. Complete Command Reference
 
-The system includes **178 userland binaries** in `/bin` alongside shell built-in commands.
+The system includes **210 userland binaries** in `/bin` (plus 6 canonical symlinks: `[`, `gunzip`, `zcat`, `lastb`, `egrep`, `fgrep`) alongside shell built-in commands.
 
 ### Userland Binaries (`/bin/*`)
 
-1. **`init`**: PID 1 Micro-Systemd supervisor executing `/etc/rc`, supervising `/etc/services.d/*.service` units in DAG order, and launching interactive `/bin/sh`.
-2. **`sh`**: Primary interactive POSIX-oriented shell with pipes, `<`/`>`/`>>`/`2>`/`2>&1` redirection, `;`/`&&`/`||` chaining, `$VAR`/`$?`/`$$` expansion, foreground TTY job control, and background jobs (`&`).
+1. **`init`**: PID 1 Micro-Systemd supervisor running `/bin/systemd-tmpfiles --create` and `/etc/rc`, supervising `/etc/services.d/*.service` units in DAG order with boot latency recording, and launching interactive `/bin/sh`.
+2. **`sh`**: Primary interactive POSIX-oriented shell with pipes, `<`/`>`/`>>`/`2>`/`2>&1` redirection, `;`/`&&`/`||` chaining, `if/then/else/fi` + `while/do/done` + `for/in/do/done` control flow, `$VAR`/`$?`/`$$` expansion, `umask`, foreground TTY job control, and background jobs (`&`).
 3. **`cat`**: Display file contents or stream standard input.
 4. **`echo`**: Print text arguments (`echo [-n] TEXT`).
 5. **`ls`**: List directory contents.
-6. **`mkdir`**: Create new directories.
+6. **`mkdir`**: Create new directories with optional recursive parent creation and mode mask (`mkdir [-p] [-m MODE] DIR...`).
 7. **`touch`**: Create empty files or update file presence.
-8. **`rm`**: Remove files from the filesystem.
+8. **`rm`**: Remove files or directory hierarchies (`rm [-f] [-r | -R] [-d] PATH...`).
 9. **`write`**: Write text to file, overwriting existing contents.
 10. **`passwd`**: Create or update `/etc/passwd` to modify SSH credentials (`passwd [USER] PASSWORD`).
 11. **`wifi`**: Wi-Fi management utility (`wifi status`, `wifi scan`, `wifi connect "SSID" "PASS"`, `wifi disconnect`).
@@ -505,7 +508,7 @@ The system includes **178 userland binaries** in `/bin` alongside shell built-in
 33. **`badptr`**: Test utility triggering invalid memory accesses to verify kernel fault handling.
 34. **`cwdtest`**: Test utility verifying directory change and getcwd behavior.
 35. **`ioctltest`**: Stress test and bounds check utility for `ioctl` interface.
-36. **`cp`**: Copy file contents from source to destination using chunked buffer streaming (`cp SRC DST`).
+36. **`cp`**: Copy files or recursive directory trees with optional attribute preservation (`cp [-r | -R] [-p] [-a] SRC DST`).
 37. **`head`**: Print first N lines of standard input or files (`head [-n N] [FILE...]`).
 38. **`tail`**: Print last N lines using a circular ring buffer (`tail [-n N] [FILE...]`).
 39. **`wc`**: Print newline, word, and byte counts for files or stdin (`wc [FILE...]`).
@@ -549,7 +552,7 @@ The system includes **178 userland binaries** in `/bin` alongside shell built-in
 77. **`cal`**: Standard Unix calendar utility printing formatted month grids and calculating day-of-week alignment (`cal [month] [year]`).
 78. **`basename`**: Strip directory and suffix from filenames (`basename <path> [suffix]`).
 79. **`dirname`**: Strip last component from file name (`dirname <path>`).
-80. **`lsof`**: List open files, active file descriptors, network sockets, and mounted filesystems (`lsof`).
+80. **`lsof`**: List live open file descriptors across running processes from `/proc/<pid>/fd` (`lsof [-p PID]`).
 81. **`mkfifo`**: Create named pipes (FIFOs) in the virtual filesystem (`mkfifo <path>`).
 82. **`cmp`**: Byte-by-byte file comparison with divergence byte and line reporting (`cmp <file1> <file2>`).
 83. **`sort`**: Sort lines of text files with reverse and numeric options (`sort [-r] [-n] [file]`).
@@ -564,11 +567,11 @@ The system includes **178 userland binaries** in `/bin` alongside shell built-in
 92. **`timeout`**: Run a command with an execution time limit and SIGKILL termination (`timeout <duration_sec> <command> [args...]`).
 93. **`ed`**: Interactive Unix line-oriented text editor (`ed [file]`).
 94. **`id`**: Print real and effective user and group identification numbers (`id [-u | -g | -un | -gn]`).
-95. **`su`**: Switch session user identity and spawn user shell environment (`su [username]`).
+95. **`su`**: Switch session user identity (verifying PBKDF2 password via `/dev/passwd` for non-root callers) and spawn user shell environment (`su [-] [username]`).
 96. **`tar`**: Tape archive manipulation tool supporting creation, listing, and extraction (`tar [-c | -t | -x] <archive> [files...]`).
 97. **`vmstat`**: Virtual memory, process scheduling, and system activity reporter (`vmstat [-d delay] [count]`).
 98. **`diff`**: Compare files line-by-line with unified difference indicators (`diff <file1> <file2>`).
-99. **`test`**: Evaluate conditional expressions and file attributes (`test <expr>` or `[ <expr> ]`).
+99. **`test`**: Evaluate POSIX conditional expressions, negation (`!`), and `stat`/`lstat` file attributes; enforces closing `]` when invoked via `/bin/[` (`test <expr>` or `[ <expr> ]`).
 100. **`expr`**: Evaluate mathematical and logical expressions (`expr <num1> <op> <num2>`).
 101. **`patch`**: Apply unified diff files directly to source files (`patch <file> <diff_file>`).
 102. **`arp`**: Display or manipulate the system ARP neighbor table (`arp [-a] [-n] [-d <host>] [-s <host> <hw_addr>]`).
@@ -648,6 +651,38 @@ The system includes **178 userland binaries** in `/bin` alongside shell built-in
 176. **`userdel`**: Remove user accounts from `/etc/passwd` and `/etc/group`, optionally purging home directories (`userdel [-r] USER`).
 177. **`groupadd`**: Register new POSIX groups in `/etc/group` with explicit or automatic GID assignment (`groupadd [-g GID] GROUP`).
 178. **`systemctl`**: Micro-Systemd control client inspecting and managing declarative `.service` units (`systemctl [list-units | status | start | stop | restart | reload | enable | disable | is-active | daemon-reload] [UNIT]`).
+179. **`journalctl`**: Query and filter kernel (`klog`), system (`/var/log/messages`), and per-unit service logs (`journalctl [-b] [-k] [-u UNIT] [-n LINES] [--no-pager]`).
+180. **`hostnamectl`**: Inspect or update system hostname, chassis, kernel, and OS release metadata (`hostnamectl [status | set-hostname NAME]`).
+181. **`timedatectl`**: Inspect or configure system UTC clock, RTC synchronization status, and `/etc/timezone` (`timedatectl [status | set-time EPOCH | set-timezone TZ]`).
+182. **`localectl`**: Inspect or configure system locale variables in `/etc/locale.conf` (`localectl [status | set-locale LANG=VAL]`).
+183. **`systemd-tmpfiles`**: Create, clean, and set permissions on volatile directories and files declared in `/etc/tmpfiles.d/*.conf` (`systemd-tmpfiles [--create] [--clean]`).
+184. **`systemd-analyze`**: Report kernel/userspace boot milestone durations and per-service startup latencies (`systemd-analyze [time | blame]`).
+185. **`coredumpctl`**: List, inspect register frames (`PC`, `EXCVADDR`, `SP`, `CAUSE`, `SIG`), or clear persisted NOR flash `ECDP` userland crash records (`coredumpctl [list | info [SEQ|PID] | clear]`).
+186. **`printf`**: Format and print arguments according to POSIX `%s`, `%d`/`%i`, `%u`, `%x`/`%X`, `%o`, `%c` specifiers and backslash escapes (`printf FORMAT [ARG...]`).
+187. **`rmdir`**: Remove empty directories with optional parent chain pruning (`rmdir [-p] DIR...`).
+188. **`install`**: Copy files or create directories while setting permission modes and ownership (`install [-d] [-m MODE] [-o UID] [-g GID] SRC... DST`).
+189. **`stty`**: Report terminal line discipline settings and dimensions (`stty [-a | size]`).
+190. **`sha256sum`**: Compute or verify SHA-256 cryptographic file digests (`sha256sum [-c] [FILE...]`).
+191. **`md5sum`**: Compute or verify RFC 1321 MD5 128-bit file digests (`md5sum [-c] [FILE...]`).
+192. **`login`**: Authenticate user credentials against `/etc/passwd`, record login session in `/var/log/wtmp`, and launch user shell (`login [USERNAME]`).
+193. **`usermod`**: Modify existing POSIX account shell, home directory, UID/GID, GECOS, or lock/unlock status (`usermod [-s SHELL] [-d HOME] [-u UID] [-g GID] [-c COMMENT] [-L | -U] USER`).
+194. **`groupdel`**: Remove a POSIX group entry from `/etc/group` (`groupdel GROUP`).
+195. **`chpasswd`**: Batch-update user passwords from `user:password` standard input lines via kernel PBKDF2-HMAC-SHA256 (`chpasswd`).
+196. **`nologin`**: Politely refuse interactive login for disabled system accounts, printing `/etc/nologin.txt` if present (`nologin`).
+197. **`last`**: Display user login and failed login (`lastb`) audit history from `/var/log/wtmp` and `/var/log/btmp` (`last [-n N]`).
+198. **`pstree`**: Display running processes as a parent-child hierarchy tree (`pstree [-p]`).
+199. **`pidof`**: Find the process IDs of running programs by name (`pidof [-s] NAME...`).
+200. **`killall`**: Send signals to all running processes matching an executable name (`killall [-s SIG | -SIG] [-v] NAME...`).
+201. **`pmap`**: Report PSRAM-Exec `ITEXT`, `UDATA`, and `[stack]` memory map of a process from `/proc/<pid>/maps` (`pmap PID...`).
+202. **`pwdx`**: Report current working directory of running processes via `/proc/<pid>/cwd` (`pwdx PID...`).
+203. **`findmnt`**: Display mounted filesystems in tabular tree view with target/fstype filters (`findmnt [-t FSTYPE] [TARGET]`).
+204. **`mountpoint`**: Test whether a directory is an active VFS mount point (`mountpoint [-q] PATH`).
+205. **`lsblk`**: List NOR flash partitions and mounted storage devices from `/proc/partitions` and `/proc/mounts` (`lsblk`).
+206. **`lslocks`**: List active kernel advisory `flock` file locks from `/proc/locks` (`lslocks`).
+207. **`uuidgen`**: Generate RFC 4122 version-4 random UUIDs using hardware TRNG entropy from `/dev/urandom` (`uuidgen`).
+208. **`ss`**: Dump active TCP and UDP socket endpoints and states (`ss [-t] [-u] [-l] [-a] [-n]`).
+209. **`gzip`**: RFC 1952 GZIP + RFC 1951 DEFLATE LZ77 compressor and decompressor (`gunzip`, `zcat` symlinks supported) (`gzip [-d] [-c] [-k] [-f] [FILE...]`).
+210. **`awk`**: Pattern scanning and field processing language supporting `-F`, `-v`, `BEGIN`/`END`, regex/relational guards, `$0..$NF`/`NR`/`NF`, arithmetic accumulators, and `print` (`awk [-F SEP] [-v VAR=VAL] 'PROGRAM' [FILE...]`).
 
 ---
 
@@ -680,7 +715,7 @@ Each serial or SSH connection runs an isolated session (`SessionChannel`) with d
 
 ### Userland programs (`/bin`)
 
-See the full 178-binary list in §5. Selected usage:
+See the full 210-binary list in §5. Selected usage:
 
 ```text
 EspressoOS:~$ /bin/echo hola mundo | /bin/cat
@@ -704,7 +739,7 @@ EspressoOS/
 │   └── config.toml          # Xtensa target config and espflash runner setup
 ├── bootloader/              # Second-stage bootloader skeleton (future phase)
 ├── kernel/                  # EspressoOS Kernel crate
-│   ├── build.rs             # Build script: compiles 178 userland ELFs and generates fixup tables
+│   ├── build.rs             # Build script: compiles & compacts 210 userland ELFs + ESPF fixup tables
 │   ├── src/
 │   │   ├── arch/xtensa/     # Context switch, ISR vectors, and SYSTIMER driver
 │   │   ├── drivers/         # Drivers: gpio, uart, i2c, spi, crypto, flash, power, ble, wifi, ssh
@@ -713,16 +748,17 @@ EspressoOS/
 │   │   ├── ota/             # OTA A/B partition management
 │   │   ├── scheduler/       # Multitasking scheduler, tasks, Round-Robin policy, processes
 │   │   ├── shell/           # Kernel fallback shell module
-│   │   ├── syscall/         # Syscall table (0..47), handlers, and trap dispatch
+│   │   ├── syscall/         # Syscall table (0..49), handlers, and trap dispatch
 │   │   ├── vfs/             # Virtual File System: inodes, devfs, pipes, sockets, mounts
+│   │   ├── coredump.rs      # Persistent 64-byte ECDP + CRC32 userland fault coredump recorder
 │   │   ├── klog.rs          # 4 KB circular kernel diagnostic ring buffer
 │   │   ├── main.rs          # Kernel entry point and boot sequencer
 │   │   ├── prelude.rs       # Memory layout, system constants, and prelude imports
 │   │   └── session.rs       # Session channels (UART / SSH)
 │   └── Cargo.toml
-├── tools/                   # Partition generation tools and test scripts (255 host unit tests)
+├── tools/                   # Partition generation tools and test scripts (261 host unit tests)
 ├── userland/                # no_std userland workspace (executes from PSRAM)
-│   ├── apps/src/bin/        # Source code for 178 userland binaries (/bin/*)
+│   ├── apps/src/bin/        # Source code for 210 userland binaries (/bin/*)
 │   ├── libc/                # Userland base library: _start, syscall wrappers, allocator
 │   └── Cargo.toml
 ├── Cargo.lock               # Cargo workspace lockfile
@@ -749,7 +785,7 @@ Flash layout defined in `kernel/src/prelude.rs` and `partitions.csv`:
 0x00020000 - 0x0041FFFF : Factory Partition / Slot A (Primary kernel, 4 MB)
 0x00420000 - 0x0081FFFF : OTA_0 Partition / Slot B (Secondary kernel, 4 MB)
 0x00820000 - 0x00FEFFFF : EspFs Filesystem (7.8 MB)
-0x00FF0000 - 0x00FFFFFF : CoreDump Partition (64 KB)
+0x00FF0000 - 0x00FFFFFF : CoreDump Partition (64 KB, ECDP + CRC32 userland fault records)
 ```
 
 ### SRAM and PSRAM Memory Layout
@@ -774,6 +810,7 @@ Flash layout defined in `kernel/src/prelude.rs` and `partitions.csv`:
 7. **Non-Reentrant Kernel Mutex Deadlock Diagnostics — FIXED**: Kernel `Mutex` disables CPU interrupts while held to protect shared resources across task contexts and interrupt handlers. To eliminate silent deadlocks when a mutex was inadvertently acquired twice on the same CPU core, atomic owner tracking was implemented. Re-entering an already held mutex on the same core is detected immediately in `lock()` and aborts with a descriptive panic indicating the core ID before spinning, preventing un-diagnosable hardware watchdog hangs. In `try_lock()`, same-core re-entrancy returns `None` safely.
 8. **Xtensa Windowed-ABI Frame-Pointer (`a7`) Syscall Clobber — FIXED**: With `-C force-frame-pointers`, LLVM Xtensa reserves `a7` as the frame pointer and passes any 7th C parameter (`arg5`) on the stack at `[a7 + 32]`; binding `in("a7") arg4` alongside `in("a8") arg5` in inline `asm!` caused LLVM to overwrite `a7` before loading `arg5`, triggering a `LoadProhibited` (`EXCVADDR=0x20`) fault when `arg5` was non-constant. `userland/libc` now routes all syscalls through a 6-register `#[unsafe(naked)] extern "C" fn sys5` trampoline (`entry a1, 32; syscall; retw.n`) and passes `MountReq*` for `Syscall::Mount (43)`, eliminating stack-passed syscall arguments altogether.
 9. **UART0 128-Byte RX FIFO Burst-Paste Overflow — FIXED**: Redrawing the full prompt and line buffer on every keystroke (`O(N^2)` TX bytes) starved RX draining when pasting >100-byte command lines at 115200 baud, latching ESP32-S3 `UART0` `rxfifo_ovf`. `/bin/sh` now emits a single `O(1)` character write when appending at end-of-line (`pos == len`), `SessionChannel::write` drains pending `UART0` RX bytes into the 16 KB session ring during console output, and `drivers/uart.rs` resets and clock-syncs `rxfifo_rst` (`reg_update`) if `rxfifo_ovf` ever asserts.
+10. **Non-`PT_LOAD` ELF Flash Bloat & Multi-User Authorization Gaps — FIXED**: Linking userland binaries with `ld --emit-relocs` previously left ~69% (`~1.95 MB`) of non-alloc `.symtab`, `.strtab`, `.rela.*`, and 4 KB padding inside every embedded binary. `kernel/build.rs::compact_elf()` now repacks each ELF after extracting `R_XTENSA_32` fixups while preserving `PT_LOAD` segments and `SHF_ALLOC` section headers, cutting the 210-binary firmware image from `3,802,816 B` (`90.67%`) down to `2,167,888 B` (`51.69%` of the 4 MB `factory` partition). Concurrently, multi-user boundaries were tightened across VFS parent-directory `w+x` (`0o3`) mutation checks, caller `umask` and `(uid, gid)` creation inheritance, UID ownership guards on `sys_kill`/`sys_setpgid`, and `uid == 0` enforcement on `/dev/passwd` (`SET_PASSWORD_CMD`), `/dev/power`, `/dev/watchdog`, `/dev/wlan0`, `sys_settimeofday`, and `sys_ota_state(op=1)`.
 
 ---
 
@@ -1049,6 +1086,14 @@ Flash layout defined in `kernel/src/prelude.rs` and `partitions.csv`:
   - Expanded userland application suite to **178 dynamic ELF binaries** (adding `sed`, `lscpu`, `useradd`, `flock`, `userdel`, `groupadd`, `systemctl`, and upgrading `stat`, `ls`, `ln`, `readlink`, `chmod`, `chown`, `chgrp`, `chroot`, `mv`, `mount`, `umount`, `df`, `pkg`, `id`, `whoami`, `su`, `httpd`, `netstat`, `tee`, `logger`), all linking within their 16 KB PSRAM execution slot budgets.
   - Hardened Xtensa Windowed-ABI syscall dispatch (`#[unsafe(naked)] extern "C" fn sys5` + `MountReq*`), added live `/proc/fsstat` filesystem capacity reporting for `/bin/df`, auto-mounted `/mnt/lfs` (`LittleFs`) at boot, and implemented full-duplex `UART0` RX draining + `rxfifo_ovf` recovery with `O(1)` shell echo.
   - Verified end-to-end on physical **ESP32-S3-WROOM-1-N16R8** hardware (`COM4`, 16 MB Flash, 8 MB Octal PSRAM) including NOR flash persistence across `reboot` (`RTC_SW_SYS_RST`) in both `EspFs` and `LittleFs`, alongside **255 host unit tests passing with 100% success rate** across 7 harnesses (`posix_lfs_tests.py` + extended `espfs_tests.py`).
+- **Phase 27 — ELF Compaction, Multi-User Security Hardening, Persistent CoreDumps & Full LFS 13.1-systemd Expansion**:
+  - Added build-time `compact_elf()` repacker in `kernel/build.rs`, stripping non-loadable `.symtab`/`.strtab`/`.rela.*`/4 KB alignment padding after `extract_fixups` while preserving `PT_LOAD` segments and `SHF_ALLOC` section headers — expanding the userland suite from 178 to **210 dynamic ELF binaries** while reducing the firmware flash image from `3,802,816 B` (`90.67%`) to **`2,167,888 B` (`51.69%` of `factory`)**.
+  - Extended syscall ABI from 48 to **50 syscalls (`0..=49`)**, adding `Priority (48)` (`nice` `-20..=19` ↔ scheduler priority `1..=40`, baseline `PRIO_DEFAULT = 20`) and `Umask (49)` (per-process creation mask, default `0o022`, inherited on `spawn`).
+  - Hardened multi-user security across VFS and drivers: parent-directory `w+x` (`0o3`) write checks on `create`/`symlink`/`unlink`/`rename`, caller `(uid, gid)` & `umask` application on created files/directories, UID ownership enforcement in `sys_kill` and `sys_setpgid`, `uid == 0` privilege guards on `/dev/passwd` (`SET_PASSWORD_CMD`), `/dev/power`, `/dev/watchdog` configuration, `/dev/wlan0` connect/disconnect, `sys_settimeofday`, and `sys_ota_state(op=1)`, plus `VERIFY_PASSWORD_CMD` for constant-time `su`/`login` authentication.
+  - Implemented persistent userland fault coredump capture (`kernel/src/coredump.rs` + `syscall/trap.rs`), recording 64-byte CRC32-protected `ECDP` frames into `0x00FF_0000` (`coredump` partition) and terminating only the faulting userland process (`128 + sig`) without panicking the kernel.
+  - Expanded `ProcFs` with `/proc/<pid>/fd` (per-FD symlinks), `/proc/<pid>/maps` (live `ITEXT`, `UDATA`, and `[stack]` ranges), `/proc/<pid>/cwd`, `/proc/locks`, `/proc/coredump`, `/proc/bootstat`, and `Nice`/`Umask` fields in `/proc/<pid>/{status,stat}`.
+  - Upgraded `/bin/sh` (`umask` builtin and single-line/multi-line `if/then/else/fi`, `while/do/done`, `for/in/do/done` control flow within `16,179 / 16,384 B` `ITEXT`), `nice`, `renice`, `lsof`, `init`, `rm` (`-rf`), `mkdir` (`-p -m`), `cp` (`-r -p -a`), `su`, and `test`/`[` (plus `/bin/{[,gunzip,zcat,lastb,egrep,fgrep}` symlinks).
+  - Added 32 new LFS 13.1-systemd userland utilities (`journalctl`, `hostnamectl`, `timedatectl`, `localectl`, `systemd-tmpfiles`, `systemd-analyze`, `coredumpctl`, `printf`, `rmdir`, `install`, `stty`, `sha256sum`, `md5sum`, `login`, `usermod`, `groupdel`, `chpasswd`, `nologin`, `last`, `pstree`, `pidof`, `killall`, `pmap`, `pwdx`, `findmnt`, `mountpoint`, `lsblk`, `lslocks`, `uuidgen`, `ss`, RFC 1952/1951 DEFLATE `gzip`, and `awk`), verified via `cargo build --release`, `cargo check --release --features "smp pms"`, and **261 host unit tests passing with 100% success rate**.
 
 ### [0.1.0] - 2026-08-06
 

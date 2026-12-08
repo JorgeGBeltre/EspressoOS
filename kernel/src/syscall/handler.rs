@@ -63,6 +63,8 @@ pub fn dispatch(
         Syscall::Tcsetpgrp => sys_tcsetpgrp(args),
         Syscall::Getuid => sys_getuid(args),
         Syscall::Setuid => sys_setuid(args),
+        Syscall::Priority => sys_priority(args),
+        Syscall::Umask => sys_umask(args),
     }
 }
 
@@ -401,7 +403,15 @@ fn sys_spawn(args: &[usize]) -> isize {
     };
 
     let entry: fn(usize) = unsafe { core::mem::transmute(loaded.entry as usize) };
-    match crate::scheduler::spawn_blocked(path, entry, argv_ptr, layout::DEFAULT_STACK_SIZE, 10, true)
+    let prio = crate::scheduler::process::nice_to_prio(crate::scheduler::process::caller_nice());
+    match crate::scheduler::spawn_blocked(
+        path,
+        entry,
+        argv_ptr,
+        layout::DEFAULT_STACK_SIZE,
+        prio,
+        true,
+    )
     {
         Ok(tid) => {
             // The slot goes on the process: reaping it is what returns the slot to
@@ -666,12 +676,24 @@ fn sys_kill(args: &[usize]) -> isize {
         return KError::InvalidArgument.as_errno();
     }
 
+    let current_tid = crate::scheduler::current();
     let mut pt = crate::scheduler::process::PROCESS_TABLE.lock();
+    let caller_uid = pt
+        .pid_of_tid(current_tid)
+        .and_then(|cp| pt.table.get(&cp))
+        .map(|p| p.uid)
+        .unwrap_or(0);
+
     if raw_target < 0 {
         let target_pgid = (-raw_target) as u32;
         let mut matched = false;
+        let mut denied = false;
         for proc in pt.table.values_mut() {
             if proc.pgid == target_pgid {
+                if caller_uid != 0 && proc.uid != caller_uid {
+                    denied = true;
+                    continue;
+                }
                 proc.pending_signals |= 1 << sig;
                 crate::scheduler::unblock_task(proc.main_task);
                 matched = true;
@@ -681,11 +703,17 @@ fn sys_kill(args: &[usize]) -> isize {
             crate::scheduler::set_need_resched();
             return 0;
         }
+        if denied {
+            return KError::PermissionDenied.as_errno();
+        }
         return KError::NotFound.as_errno();
     }
 
     let pid = raw_target as u32;
     if let Some(proc) = pt.table.get_mut(&pid) {
+        if caller_uid != 0 && proc.uid != caller_uid {
+            return KError::PermissionDenied.as_errno();
+        }
         proc.pending_signals |= 1 << sig;
 
         crate::scheduler::unblock_task(proc.main_task);
@@ -716,14 +744,27 @@ fn sys_getpgid(args: &[usize]) -> isize {
 fn sys_setpgid(args: &[usize]) -> isize {
     let pid = arg(args, 0) as u32;
     let pgid = arg(args, 1) as u32;
+    let caller_pid = crate::scheduler::process::get_current_pid();
     let target = if pid == 0 {
-        match crate::scheduler::process::get_current_pid() {
+        match caller_pid {
             Some(p) => p,
             None => return KError::NotFound.as_errno(),
         }
     } else {
         pid
     };
+    let (caller_uid, _) = crate::scheduler::process::caller_creds();
+    if caller_uid != 0 && Some(target) != caller_pid {
+        let allowed = crate::scheduler::process::PROCESS_TABLE
+            .lock()
+            .table
+            .get(&target)
+            .map(|p| p.parent_pid == caller_pid && p.uid == caller_uid)
+            .unwrap_or(false);
+        if !allowed {
+            return KError::PermissionDenied.as_errno();
+        }
+    }
     let new_pgid = if pgid == 0 { target } else { pgid };
     match crate::scheduler::process::set_pgid(target, new_pgid) {
         Ok(()) => 0,
@@ -985,7 +1026,10 @@ fn sys_gettimeofday(args: &[usize]) -> isize {
 }
 
 fn sys_settimeofday(args: &[usize]) -> isize {
-    let tv_ptr = arg(args, 0) as *const timeval;
+    if crate::scheduler::process::caller_creds().0 != 0 {
+        return KError::PermissionDenied.as_errno();
+    }
+    let tv_ptr = arg(args, 0) as *mut timeval;
     if let Err(e) = validate_user(tv_ptr as usize, core::mem::size_of::<timeval>()) {
         return e.as_errno();
     }
@@ -1010,6 +1054,9 @@ fn sys_ota_state(args: &[usize]) -> isize {
             Err(e) => e.as_errno(),
         }
     } else if op == 1 {
+        if crate::scheduler::process::caller_creds().0 != 0 {
+            return KError::PermissionDenied.as_errno();
+        }
         let state_raw = arg(args, 1) as u32;
         let state = crate::ota::OtaImgState::from_raw(state_raw);
         match crate::ota::set_state(state) {
@@ -1204,4 +1251,26 @@ fn sys_setuid(args: &[usize]) -> isize {
     let uid = (arg(args, 0) & 0xFFFF) as u16;
     let gid = (arg(args, 1) & 0xFFFF) as u16;
     ret_unit(crate::scheduler::process::set_caller_creds(uid, gid))
+}
+
+fn sys_priority(args: &[usize]) -> isize {
+    let op = arg(args, 0);
+    let target_pid = arg(args, 1) as u32;
+    if op == 0 {
+        // Linux raw getpriority convention: return (20 - nice) in 1..=40 so negative nice >= 0.
+        match crate::scheduler::process::get_process_nice(target_pid) {
+            Ok(nice) => (20isize) - (nice as isize),
+            Err(e) => e.as_errno(),
+        }
+    } else if op == 1 {
+        let req_nice = (arg(args, 2) as isize).clamp(-20, 19) as i8;
+        ret_unit(crate::scheduler::process::set_process_nice(target_pid, req_nice))
+    } else {
+        KError::InvalidArgument.as_errno()
+    }
+}
+
+fn sys_umask(args: &[usize]) -> isize {
+    let mask = (arg(args, 0) & 0o0777) as u16;
+    crate::scheduler::process::set_caller_umask(mask) as isize
 }

@@ -666,9 +666,18 @@ fn process_ctl(units: &mut [Unit; MAX_UNITS]) -> bool {
 pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     let _ = mkdir("/run/systemd");
     let _ = mkdir("/var/log");
+    let boot_t0 = uptime_ms();
     println!("[init] Micro-Systemd supervisor up");
     klog("Micro-Systemd supervisor starting /etc/rc");
 
+    let tf_argv = [b"systemd-tmpfiles\0".as_ptr(), b"--create\0".as_ptr(), core::ptr::null()];
+    let tf_pid = spawn("/bin/systemd-tmpfiles", tf_argv.as_ptr());
+    if tf_pid >= 0 {
+        let mut tf_st = 0;
+        let _ = waitpid(tf_pid as i32, &mut tf_st, 0);
+    }
+
+    let rc_t0 = uptime_ms();
     let rc_argv = [b"sh\0".as_ptr(), b"/etc/rc\0".as_ptr(), core::ptr::null()];
     let rc_pid = spawn("/bin/sh", rc_argv.as_ptr());
     if rc_pid >= 0 {
@@ -677,16 +686,43 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     } else {
         println!("[init] warning: failed to spawn /etc/rc ({})", rc_pid);
     }
+    let rc_elapsed = uptime_ms().saturating_sub(rc_t0) as u32;
 
     load_units();
     let units = unsafe { &mut *core::ptr::addr_of_mut!(UNITS) };
     let mut order = [0usize; MAX_UNITS];
     let n_ord = topo_order(units, &mut order);
+    let blame_fd = open("/run/systemd/boot.blame", O_WRONLY | O_CREATE | O_TRUNC);
+    if blame_fd >= 0 {
+        let mut ibuf = [0u8; 16];
+        let b = fmt_u32(rc_elapsed, &mut ibuf);
+        let _ = write(blame_fd as i32, b);
+        let _ = write(blame_fd as i32, b"\trc-local.service\n");
+    }
     for k in 0..n_ord {
         let idx = order[k];
         if units[idx].enabled {
+            let ut0 = uptime_ms();
             start_unit(units, idx);
+            let u_ms = uptime_ms().saturating_sub(ut0) as u32;
+            if blame_fd >= 0 {
+                let mut ibuf = [0u8; 16];
+                let b = fmt_u32(u_ms, &mut ibuf);
+                let _ = write(blame_fd as i32, b);
+                let _ = write(blame_fd as i32, b"\t");
+                let _ = write(blame_fd as i32, units[idx].name_str().as_bytes());
+                let _ = write(blame_fd as i32, b".service\n");
+            }
         }
+    }
+    let total_user_ms = uptime_ms().saturating_sub(boot_t0) as u32;
+    if blame_fd >= 0 {
+        let _ = write(blame_fd as i32, b"#userspace_ms\t");
+        let mut ibuf = [0u8; 16];
+        let b = fmt_u32(total_user_ms, &mut ibuf);
+        let _ = write(blame_fd as i32, b);
+        let _ = write(blame_fd as i32, b"\n");
+        close(blame_fd as i32);
     }
     write_state_snapshot(units);
 

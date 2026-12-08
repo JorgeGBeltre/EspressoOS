@@ -3,7 +3,7 @@
 
 use libc::{
     arg, chdir, close, dup2, getcwd, getpid, open, pipe, read, readdir, setpgid, spawn, tcsetpgrp,
-    uptime_ms, waitpid, write, yield_now, O_APPEND, O_CREATE, O_RDONLY, O_TRUNC, O_WRONLY,
+    umask, uptime_ms, waitpid, write, yield_now, O_APPEND, O_CREATE, O_RDONLY, O_TRUNC, O_WRONLY,
     PATH_MAX, WNOHANG,
 };
 
@@ -32,6 +32,60 @@ static mut ENV_KEYS: [[u8; KEY_MAX]; ENV_MAX] = [[0; KEY_MAX]; ENV_MAX];
 static mut ENV_KLEN: [usize; ENV_MAX] = [0; ENV_MAX];
 static mut ENV_VALS: [[u8; VAL_MAX]; ENV_MAX] = [[0; VAL_MAX]; ENV_MAX];
 static mut ENV_VLEN: [usize; ENV_MAX] = [0; ENV_MAX];
+
+#[inline(never)]
+fn bshift(buf: &mut [u8], src: usize, dst: usize, count: usize) {
+    if count == 0 || src == dst || src.max(dst) + count > buf.len() {
+        return;
+    }
+    let ptr = buf.as_mut_ptr();
+    unsafe {
+        if dst < src {
+            let mut k = 0usize;
+            while k < count {
+                *ptr.add(dst + k) = *ptr.add(src + k);
+                k += 1;
+            }
+        } else {
+            let mut k = count;
+            while k > 0 {
+                k -= 1;
+                *ptr.add(dst + k) = *ptr.add(src + k);
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn bcopy(dst: &mut [u8], off: usize, src: &[u8]) -> usize {
+    if off >= dst.len() || src.is_empty() {
+        return 0;
+    }
+    let n = src.len().min(dst.len() - off);
+    unsafe {
+        core::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().add(off), n);
+    }
+    n
+}
+
+#[inline(never)]
+fn sw(a: &[u8], p: &[u8]) -> bool {
+    a.len() >= p.len() && sub(a, 0, p.len()) == p
+}
+
+#[inline(never)]
+fn ew(a: &[u8], s: &[u8]) -> bool {
+    a.len() >= s.len() && sub(a, a.len() - s.len(), a.len()) == s
+}
+
+#[inline(always)]
+fn sub(b: &[u8], s: usize, e: usize) -> &[u8] {
+    if s >= e || e > b.len() {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(b.as_ptr().add(s), e - s) }
+    }
+}
 
 #[inline(never)]
 fn puts(s: &[u8]) {
@@ -65,14 +119,13 @@ fn fmt_usize(mut n: usize, buf: &mut [u8; 16]) -> &[u8] {
     &buf[..k]
 }
 
-#[inline(never)]
 fn fmt_i32(v: i32, buf: &mut [u8; 16]) -> &[u8] {
     if v < 0 {
         let mut ubuf = [0u8; 16];
         let ub = fmt_usize((-v) as usize, &mut ubuf);
         buf[0] = b'-';
-        buf[1..1 + ub.len()].copy_from_slice(ub);
-        &buf[..1 + ub.len()]
+        let n = bcopy(buf, 1, ub);
+        sub(buf, 0, 1 + n)
     } else {
         fmt_usize(v as usize, buf)
     }
@@ -128,13 +181,11 @@ fn env_set(key: &[u8], val: &[u8]) {
     if key.is_empty() || key.len() > KEY_MAX {
         return;
     }
-    let vlen = val.len().min(VAL_MAX);
     unsafe {
         let mut free_slot = None;
         for i in 0..ENV_MAX {
-            if ENV_KLEN[i] == key.len() && &ENV_KEYS[i][..key.len()] == key {
-                ENV_VALS[i][..vlen].copy_from_slice(&val[..vlen]);
-                ENV_VLEN[i] = vlen;
+            if ENV_KLEN[i] == key.len() && sub(&ENV_KEYS[i], 0, key.len()) == key {
+                ENV_VLEN[i] = bcopy(&mut ENV_VALS[i], 0, val);
                 return;
             }
             if ENV_KLEN[i] == 0 && free_slot.is_none() {
@@ -142,10 +193,8 @@ fn env_set(key: &[u8], val: &[u8]) {
             }
         }
         if let Some(i) = free_slot {
-            ENV_KEYS[i][..key.len()].copy_from_slice(key);
-            ENV_KLEN[i] = key.len();
-            ENV_VALS[i][..vlen].copy_from_slice(&val[..vlen]);
-            ENV_VLEN[i] = vlen;
+            ENV_KLEN[i] = bcopy(&mut ENV_KEYS[i], 0, key);
+            ENV_VLEN[i] = bcopy(&mut ENV_VALS[i], 0, val);
         }
     }
 }
@@ -153,7 +202,7 @@ fn env_set(key: &[u8], val: &[u8]) {
 fn env_unset(key: &[u8]) {
     unsafe {
         for i in 0..ENV_MAX {
-            if ENV_KLEN[i] == key.len() && &ENV_KEYS[i][..key.len()] == key {
+            if ENV_KLEN[i] == key.len() && sub(&ENV_KEYS[i], 0, key.len()) == key {
                 ENV_KLEN[i] = 0;
                 ENV_VLEN[i] = 0;
             }
@@ -165,16 +214,15 @@ fn env_get<'a>(key: &[u8], out: &'a mut [u8; PATH_MAX]) -> Option<&'a [u8]> {
     if key == b"PWD" {
         let n = getcwd(out);
         if n >= 0 {
-            return Some(&out[..n as usize]);
+            return Some(sub(out, 0, n as usize));
         }
         return None;
     }
     unsafe {
         for i in 0..ENV_MAX {
-            if ENV_KLEN[i] == key.len() && &ENV_KEYS[i][..key.len()] == key {
-                let vl = ENV_VLEN[i];
-                out[..vl].copy_from_slice(&ENV_VALS[i][..vl]);
-                return Some(&out[..vl]);
+            if ENV_KLEN[i] == key.len() && sub(&ENV_KEYS[i], 0, key.len()) == key {
+                let vl = bcopy(out, 0, sub(&ENV_VALS[i], 0, ENV_VLEN[i]));
+                return Some(sub(out, 0, vl));
             }
         }
     }
@@ -201,6 +249,24 @@ fn sync_env_file() {
     close(fd);
 }
 
+#[inline(never)]
+fn split_kv(s: &[u8]) -> Option<(&[u8], &[u8], bool)> {
+    let mut eq = 0usize;
+    while eq < s.len() && s[eq] != b'=' {
+        eq += 1;
+    }
+    if eq == 0 || eq >= s.len() {
+        return None;
+    }
+    let k = sub(s, 0, eq);
+    let mut v = sub(s, eq + 1, s.len());
+    let quoted = v.len() >= 2 && (v[0] == b'"' || v[0] == b'\'') && v[v.len() - 1] == v[0];
+    if quoted {
+        v = sub(v, 1, v.len() - 1);
+    }
+    Some((k, v, quoted))
+}
+
 fn parse_env_blob(blob: &[u8], require_export_prefix: bool) {
     let mut start = 0usize;
     let n = blob.len();
@@ -215,22 +281,13 @@ fn parse_env_blob(blob: &[u8], require_export_prefix: bool) {
         }
         let (ts, te) = trim(blob, start, e);
         if ts < te && blob[ts] != b'#' {
-            let line = &blob[ts..te];
+            let line = sub(blob, ts, te);
             let assign = if require_export_prefix {
-                if line.starts_with(b"export ") {
-                    &line[7..]
-                } else {
-                    &[][..]
-                }
+                if line.starts_with(b"export ") { sub(line, 7, line.len()) } else { &[] }
             } else {
                 line
             };
-            if let Some(eq) = assign.iter().position(|&b| b == b'=') {
-                let k = &assign[..eq];
-                let mut v = &assign[eq + 1..];
-                if v.len() >= 2 && (v[0] == b'"' || v[0] == b'\'') && v[v.len() - 1] == v[0] {
-                    v = &v[1..v.len() - 1];
-                }
+            if let Some((k, v, _)) = split_kv(assign) {
                 env_set(k, v);
             }
         }
@@ -282,22 +339,24 @@ fn push_history_mem(entry: &[u8]) {
     unsafe {
         if HISTORY_COUNT > 0 {
             let prev = (HISTORY_COUNT - 1) % HISTORY_MAX;
-            if HISTORY_LENS[prev] == entry.len() && &HISTORY_BUF[prev][..entry.len()] == entry {
+            if HISTORY_LENS[prev] == entry.len() && sub(&HISTORY_BUF[prev], 0, entry.len()) == entry {
                 return;
             }
         }
         let slot = HISTORY_COUNT % HISTORY_MAX;
-        HISTORY_BUF[slot][..entry.len()].copy_from_slice(entry);
-        HISTORY_LENS[slot] = entry.len();
+        HISTORY_LENS[slot] = bcopy(&mut HISTORY_BUF[slot], 0, entry);
         HISTORY_COUNT += 1;
     }
 }
 
+#[inline(never)]
+fn open_hist(flags: u32) -> isize {
+    let fd = open("/root/.sh_history", flags);
+    if fd >= 0 { fd } else { open("/tmp/.sh_history", flags) }
+}
+
 fn load_history() {
-    let mut fd = open("/root/.sh_history", O_RDONLY);
-    if fd < 0 {
-        fd = open("/tmp/.sh_history", O_RDONLY);
-    }
+    let fd = open_hist(O_RDONLY);
     if fd < 0 {
         return;
     }
@@ -319,7 +378,7 @@ fn load_history() {
             le -= 1;
         }
         if le > s {
-            push_history_mem(&hbuf[s..le]);
+            push_history_mem(sub(&hbuf, s, le));
         }
         s = e + 1;
     }
@@ -330,12 +389,9 @@ fn record_history(entry: &[u8]) {
     if s >= e {
         return;
     }
-    let slice = &entry[s..e];
+    let slice = sub(entry, s, e);
     push_history_mem(slice);
-    let mut fd = open("/root/.sh_history", O_WRONLY | O_CREATE | O_APPEND);
-    if fd < 0 {
-        fd = open("/tmp/.sh_history", O_WRONLY | O_CREATE | O_APPEND);
-    }
+    let fd = open_hist(O_WRONLY | O_CREATE | O_APPEND);
     if fd >= 0 {
         let _ = write(fd as i32, slice);
         let _ = write(fd as i32, b"\n");
@@ -354,11 +410,8 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
             i += 1;
             let u = unsafe { arg(argv, i) };
             unsafe {
-                let bytes = u.as_bytes();
                 let ubuf = &mut *core::ptr::addr_of_mut!(USER_BUF);
-                let len = bytes.len().min(ubuf.len());
-                ubuf[..len].copy_from_slice(&bytes[..len]);
-                USER_LEN = len;
+                USER_LEN = bcopy(ubuf, 0, u.as_bytes());
             }
         } else if a == "-c" && i + 1 < argc {
             i += 1;
@@ -378,8 +431,8 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
             putln(b"sh: -c command too long");
             return 1;
         }
-        buf[..bytes.len()].copy_from_slice(bytes);
-        let (s, e) = trim(&buf, 0, bytes.len());
+        let n = bcopy(&mut buf[..LINE], 0, bytes);
+        let (s, e) = trim(&buf, 0, n);
         let _ = run_line(&mut buf, s, e);
         return get_status();
     }
@@ -418,56 +471,67 @@ fn run_script(path: &str) -> i32 {
         return 1;
     }
     let file = unsafe { &mut *core::ptr::addr_of_mut!(SCRIPT_BUF) };
-    let mut total = 0usize;
-    loop {
-        if total == file.len() {
-            let mut probe = [0u8; 1];
-            if read(fd as i32, &mut probe) > 0 {
-                close(fd as i32);
-                puts(b"sh: script too large: ");
-                putln(path.as_bytes());
-                return 1;
-            }
+    let mut end = 0usize;
+    while end < file.len() {
+        let n = read(fd as i32, &mut file[end..]);
+        if n <= 0 {
             break;
         }
-        let n = read(fd as i32, &mut file[total..]);
-        if n < 0 {
-            close(fd as i32);
-            puts(b"sh: read error on ");
-            putln(path.as_bytes());
-            return 1;
-        }
-        if n == 0 {
-            break;
-        }
-        total += n as usize;
+        end += n as usize;
     }
     close(fd as i32);
 
-    let end = total;
     let mut buf = [0u8; LINE + 1];
-    let mut start = 0usize;
+    let mut blen = 0usize;
+    let mut depth = 0usize;
     let mut i = 0usize;
-    while i <= end {
-        if i == end || file[i] == b'\n' {
-            let mut line: &[u8] = &file[start..i];
-            if line.last() == Some(&b'\r') {
-                line = &line[..line.len() - 1];
-            }
-            if line.len() > LINE {
-                puts(b"sh: line too long, skipped in ");
-                putln(path.as_bytes());
-            } else {
-                let m = line.len();
-                buf[..m].copy_from_slice(line);
-                let (s, e) = trim(&buf, 0, m);
-                if s < e && buf[s] != b'#' && !run_line(&mut buf, s, e) {
-                    return get_status();
-                }
-            }
-            start = i + 1;
+    while i < end {
+        let mut le = i;
+        while le < end && file[le] != b'\n' {
+            le += 1;
         }
-        i += 1;
+        let mut e0 = le;
+        if e0 > i && file[e0 - 1] == b'\r' {
+            e0 -= 1;
+        }
+        let (ts, te) = trim(file, i, e0);
+        i = le + 1;
+        if ts >= te || file[ts] == b'#' {
+            continue;
+        }
+        let part = sub(file, ts, te);
+        if (sw(part, b"if ") && !ew(part, b"fi"))
+            || ((sw(part, b"for ") || sw(part, b"while ")) && !ew(part, b"done"))
+        {
+            depth += 1;
+        }
+        if blen > 0 {
+            let cur = sub(&buf, 0, blen);
+            let sep: &[u8] = if buf[blen - 1] == b';'
+                || ew(cur, b"then")
+                || ew(cur, b"do")
+                || ew(cur, b"else")
+            {
+                b" "
+            } else {
+                b"; "
+            };
+            blen += bcopy(&mut buf[..LINE], blen, sep);
+        }
+        blen += bcopy(&mut buf[..LINE], blen, part);
+        if depth > 0 && (part == b"fi" || part == b"done" || ew(part, b" fi") || ew(part, b" done") || ew(part, b";fi") || ew(part, b";done")) {
+            depth -= 1;
+        }
+        if depth == 0 {
+            let cont = run_line(&mut buf, 0, blen);
+            blen = 0;
+            if !cont {
+                return get_status();
+            }
+        }
+    }
+    if blen > 0 {
+        let _ = run_line(&mut buf, 0, blen);
     }
     get_status()
 }
@@ -501,29 +565,27 @@ fn expand_segment(src: &[u8], out: &mut [u8; LINE + 1]) -> usize {
             if next == b'?' {
                 let mut nbuf = [0u8; 16];
                 let bytes = fmt_i32(get_status(), &mut nbuf);
-                let cp = bytes.len().min(LINE - w);
-                exp[w..w + cp].copy_from_slice(&bytes[..cp]);
-                w += cp;
+                w += bcopy(&mut exp[..LINE], w, bytes);
                 r += 2;
                 continue;
             } else if next == b'$' {
                 let mut nbuf = [0u8; 16];
                 let bytes = fmt_usize(getpid() as usize, &mut nbuf);
-                let cp = bytes.len().min(LINE - w);
-                exp[w..w + cp].copy_from_slice(&bytes[..cp]);
-                w += cp;
+                w += bcopy(&mut exp[..LINE], w, bytes);
                 r += 2;
                 continue;
             } else if next == b'{' {
-                if let Some(close_rel) = src[r + 2..].iter().position(|&b| b == b'}') {
-                    let key = &src[r + 2..r + 2 + close_rel];
+                let mut close_pos = r + 2;
+                while close_pos < src.len() && src[close_pos] != b'}' {
+                    close_pos += 1;
+                }
+                if close_pos < src.len() {
+                    let key = sub(src, r + 2, close_pos);
                     let mut vbuf = [0u8; PATH_MAX];
                     if let Some(val) = env_get(key, &mut vbuf) {
-                        let cp = val.len().min(LINE - w);
-                        exp[w..w + cp].copy_from_slice(&val[..cp]);
-                        w += cp;
+                        w += bcopy(&mut exp[..LINE], w, val);
                     }
-                    r += 3 + close_rel;
+                    r = close_pos + 1;
                     continue;
                 }
             } else if is_var_char(next) {
@@ -531,12 +593,10 @@ fn expand_segment(src: &[u8], out: &mut [u8; LINE + 1]) -> usize {
                 while kend < src.len() && is_var_char(src[kend]) {
                     kend += 1;
                 }
-                let key = &src[r + 1..kend];
+                let key = sub(src, r + 1, kend);
                 let mut vbuf = [0u8; PATH_MAX];
                 if let Some(val) = env_get(key, &mut vbuf) {
-                    let cp = val.len().min(LINE - w);
-                    exp[w..w + cp].copy_from_slice(&val[..cp]);
-                    w += cp;
+                    w += bcopy(&mut exp[..LINE], w, val);
                 }
                 r = kend;
                 continue;
@@ -547,28 +607,33 @@ fn expand_segment(src: &[u8], out: &mut [u8; LINE + 1]) -> usize {
         r += 1;
     }
 
-    out[..w].copy_from_slice(&exp[..w]);
-    out[w] = 0;
-    w
+    let n = bcopy(&mut out[..LINE], 0, sub(exp, 0, w));
+    out[n] = 0;
+    n
 }
 
 fn is_assignment_only(seg: &[u8]) -> Option<(&[u8], &[u8])> {
-    let eq = seg.iter().position(|&b| b == b'=')?;
-    if eq == 0 {
+    let (key, val, quoted) = split_kv(seg)?;
+    if key[0] >= b'0' && key[0] <= b'9' {
         return None;
     }
-    let key = &seg[..eq];
-    for (idx, &b) in key.iter().enumerate() {
-        if (idx == 0 && b >= b'0' && b <= b'9') || !is_var_char(b) {
+    let mut k = 0usize;
+    while k < key.len() {
+        if !is_var_char(key[k]) {
             return None;
         }
+        k += 1;
     }
-    let rest = &seg[eq + 1..];
-    let quoted = rest.len() >= 2 && (rest[0] == b'"' || rest[0] == b'\'') && rest[rest.len() - 1] == rest[0];
-    if rest.contains(&b' ') && !quoted {
-        return None;
+    if !quoted {
+        let mut j = 0usize;
+        while j < val.len() {
+            if val[j] == b' ' {
+                return None;
+            }
+            j += 1;
+        }
     }
-    Some((key, if quoted { &rest[1..rest.len() - 1] } else { rest }))
+    Some((key, val))
 }
 
 fn builtin_export(rest: &[u8]) {
@@ -579,9 +644,9 @@ fn builtin_export(rest: &[u8]) {
                 let kl = ENV_KLEN[i];
                 if kl > 0 {
                     puts(b"export ");
-                    puts(&ENV_KEYS[i][..kl]);
+                    puts(sub(&ENV_KEYS[i], 0, kl));
                     puts(b"=\"");
-                    puts(&ENV_VALS[i][..ENV_VLEN[i]]);
+                    puts(sub(&ENV_VALS[i], 0, ENV_VLEN[i]));
                     putln(b"\"");
                 }
             }
@@ -589,14 +654,8 @@ fn builtin_export(rest: &[u8]) {
         set_status(0);
         return;
     }
-    let sub = &rest[s..e];
-    if let Some(eq) = sub.iter().position(|&b| b == b'=') {
-        let key = &sub[..eq];
-        let mut val = &sub[eq + 1..];
-        if val.len() >= 2 && (val[0] == b'"' || val[0] == b'\'') && val[val.len() - 1] == val[0] {
-            val = &val[1..val.len() - 1];
-        }
-        env_set(key, val);
+    if let Some((k, v, _)) = split_kv(sub(rest, s, e)) {
+        env_set(k, v);
     }
     sync_env_file();
     set_status(0);
@@ -611,7 +670,7 @@ fn builtin_history() {
             puts(b"  ");
             puts(fmt_usize(idx + 1, &mut nbuf));
             puts(b"  ");
-            putln(&HISTORY_BUF[slot][..HISTORY_LENS[slot]]);
+            putln(sub(&HISTORY_BUF[slot], 0, HISTORY_LENS[slot]));
         }
     }
     set_status(0);
@@ -622,21 +681,26 @@ fn exec_line(raw_buf: &[u8], s: usize, e: usize) -> bool {
         return true;
     }
     let mut exp_line = [0u8; LINE + 1];
-    let elen = expand_segment(&raw_buf[s..e], &mut exp_line);
-    let (s, e) = trim(&exp_line, 0, elen);
+    let elen = expand_segment(sub(raw_buf, s, e), &mut exp_line);
+    let (mut s, e) = trim(&exp_line, 0, elen);
+    while sub(&exp_line, s, e).starts_with(b"sudo ") {
+        s = trim(&exp_line, s + 5, e).0;
+    }
     if s >= e {
         return true;
     }
-
-    let slice = &exp_line[s..e];
+    let slice = sub(&exp_line, s, e);
     if slice == b"exit" || slice.starts_with(b"exit ") {
         if slice.len() > 5 {
             let mut code = 0i32;
             let (cs, ce) = trim(&exp_line, s + 5, e);
-            for &b in &exp_line[cs..ce] {
+            let mut k = cs;
+            while k < ce {
+                let b = exp_line[k];
                 if b >= b'0' && b <= b'9' {
                     code = code * 10 + (b - b'0') as i32;
                 }
+                k += 1;
             }
             set_status(code);
         }
@@ -652,19 +716,8 @@ fn exec_line(raw_buf: &[u8], s: usize, e: usize) -> bool {
         set_status(0);
         return true;
     }
-    if slice == b"true" {
-        set_status(0);
-        return true;
-    }
-    if slice == b"false" {
-        set_status(1);
-        return true;
-    }
-    if slice.starts_with(b"sudo ") {
-        let (ss, se) = trim(&exp_line, s + 5, e);
-        if ss < se {
-            return exec_line(&exp_line, ss, se);
-        }
+    if slice == b"true" || slice == b"false" {
+        set_status(if slice[0] == b't' { 0 } else { 1 });
         return true;
     }
     if slice == b"history" {
@@ -673,10 +726,6 @@ fn exec_line(raw_buf: &[u8], s: usize, e: usize) -> bool {
     }
 
     if find_top(&exp_line, s, e, b'|').is_none() && find_top(&exp_line, s, e, b'>').is_none() {
-        if slice == b"pwd" || slice.starts_with(b"pwd ") {
-            builtin_pwd();
-            return true;
-        }
         if slice == b"cd" || slice.starts_with(b"cd ") {
             builtin_cd(slice);
             return true;
@@ -686,22 +735,26 @@ fn exec_line(raw_buf: &[u8], s: usize, e: usize) -> bool {
             return true;
         }
         if slice.starts_with(b"export ") {
-            builtin_export(&slice[7..]);
+            builtin_export(sub(slice, 7, slice.len()));
             return true;
         }
         if slice.starts_with(b"unset ") {
-            let (ks, ke) = trim(&slice[6..], 0, slice.len() - 6);
+            let (ks, ke) = trim(slice, 6, slice.len());
             if ks < ke {
-                env_unset(&slice[6 + ks..6 + ke]);
+                env_unset(sub(slice, ks, ke));
                 sync_env_file();
             }
             set_status(0);
             return true;
         }
+        if slice == b"umask" || slice.starts_with(b"umask ") {
+            builtin_umask(slice);
+            return true;
+        }
         if slice.starts_with(b". ") || slice.starts_with(b"source ") {
             let skip = if slice[0] == b'.' { 2 } else { 7 };
-            let (ps, pe) = trim(&slice[skip..], 0, slice.len() - skip);
-            if let Some(spath) = ascii_str(&slice[skip + ps..skip + pe]) {
+            let (ps, pe) = trim(slice, skip, slice.len());
+            if let Some(spath) = ascii_str(sub(slice, ps, pe)) {
                 let st = run_script(spath);
                 set_status(st);
             }
@@ -753,7 +806,167 @@ enum ChainOp {
     Or,
 }
 
+#[inline(never)]
+fn strip_semi(b: &[u8]) -> &[u8] {
+    let (s, mut e) = trim(b, 0, b.len());
+    if e > s && b[e - 1] == b';' {
+        e -= 1;
+    }
+    sub(b, s, e)
+}
+
+#[inline(never)]
+fn find_kw(hay: &[u8], kw: &[u8]) -> Option<usize> {
+    if hay.len() < kw.len() {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut quote: u8 = 0;
+    while i + kw.len() <= hay.len() {
+        let c = hay[i];
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+        } else if c == b'\'' || c == b'"' {
+            quote = c;
+        } else if sub(hay, i, i + kw.len()) == kw {
+            let l = i == 0 || hay[i - 1] == b' ' || hay[i - 1] == b';' || hay[i - 1] == b'\t';
+            let r_i = i + kw.len();
+            let r = r_i == hay.len() || hay[r_i] == b' ' || hay[r_i] == b';' || hay[r_i] == b'\t';
+            if l && r {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline(never)]
+fn run_sub(slice: &[u8]) -> bool {
+    let sub_s = strip_semi(slice);
+    if sub_s.is_empty() {
+        return true;
+    }
+    let mut tmp = [0u8; LINE + 1];
+    let n = bcopy(&mut tmp[..LINE], 0, sub_s);
+    run_line(&mut tmp, 0, n)
+}
+
+#[inline(never)]
+fn try_control_flow(raw: &[u8]) -> Option<bool> {
+    let (s, e) = trim(raw, 0, raw.len());
+    let line = sub(raw, s, e);
+    if line.len() > 7 && sw(line, b"if ") && ew(line, b"fi") {
+        let inner = sub(line, 3, line.len() - 2);
+        let tp = find_kw(inner, b"then")?;
+        if !run_sub(sub(inner, 0, tp)) {
+            return Some(false);
+        }
+        let rest = sub(inner, tp + 4, inner.len());
+        let (tb, eb) = match find_kw(rest, b"else") {
+            Some(ep) => (sub(rest, 0, ep), Some(sub(rest, ep + 4, rest.len()))),
+            None => (rest, None),
+        };
+        if get_status() == 0 {
+            return Some(run_sub(tb));
+        } else if let Some(el) = eb {
+            return Some(run_sub(el));
+        }
+        set_status(0);
+        return Some(true);
+    }
+    if line.len() > 12 && sw(line, b"while ") && ew(line, b"done") {
+        let inner = sub(line, 6, line.len() - 4);
+        let dp = find_kw(inner, b"do")?;
+        let mut g = 0usize;
+        while g < 256 {
+            if !run_sub(sub(inner, 0, dp)) {
+                return Some(false);
+            }
+            if get_status() != 0 {
+                set_status(0);
+                break;
+            }
+            if !run_sub(sub(inner, dp + 2, inner.len())) {
+                return Some(false);
+            }
+            g += 1;
+        }
+        return Some(true);
+    }
+    if line.len() > 12 && sw(line, b"for ") && ew(line, b"done") {
+        let inner = sub(line, 4, line.len() - 4);
+        let ip = find_kw(inner, b"in")?;
+        let dp = find_kw(inner, b"do")?;
+        if dp <= ip {
+            return None;
+        }
+        let var = strip_semi(sub(inner, 0, ip));
+        let mut exp_items = [0u8; LINE + 1];
+        let elen = expand_segment(strip_semi(sub(inner, ip + 2, dp)), &mut exp_items);
+        let body = sub(inner, dp + 2, inner.len());
+        let mut k = 0usize;
+        while k < elen {
+            while k < elen && (exp_items[k] == b' ' || exp_items[k] == b'\t') {
+                k += 1;
+            }
+            let ws = k;
+            while k < elen && exp_items[k] != b' ' && exp_items[k] != b'\t' {
+                k += 1;
+            }
+            if k > ws {
+                env_set(var, sub(&exp_items, ws, k));
+                if !run_sub(body) {
+                    return Some(false);
+                }
+            }
+        }
+        sync_env_file();
+        return Some(true);
+    }
+    None
+}
+
+fn builtin_umask(line: &[u8]) {
+    let (ts, te) = if line.len() > 5 {
+        trim(&line[5..], 0, line.len() - 5)
+    } else {
+        (0, 0)
+    };
+    if ts >= te {
+        let cur = umask(0o022);
+        let _ = umask(cur);
+        let out = [
+            b'0',
+            b'0' + ((cur >> 6) & 7) as u8,
+            b'0' + ((cur >> 3) & 7) as u8,
+            b'0' + (cur & 7) as u8,
+        ];
+        putln(&out);
+        set_status(0);
+        return;
+    }
+    let mut val = 0u16;
+    for &b in &line[5 + ts..5 + te] {
+        if b < b'0' || b > b'7' {
+            putln(b"umask: invalid octal mask");
+            set_status(1);
+            return;
+        }
+        val = (val << 3) | ((b - b'0') as u16);
+    }
+    let _ = umask(val);
+    set_status(0);
+}
+
 fn run_line(buf: &mut [u8], s: usize, e: usize) -> bool {
+    if s < e {
+        if let Some(cont) = try_control_flow(&buf[s..e]) {
+            return cont;
+        }
+    }
     let mut seg_start = s;
     let mut prev_op = ChainOp::Always;
     let mut i = s;
@@ -807,18 +1020,6 @@ fn run_line(buf: &mut [u8], s: usize, e: usize) -> bool {
     true
 }
 
-fn builtin_pwd() {
-    let mut cwd = [0u8; PATH_MAX];
-    let n = getcwd(&mut cwd);
-    if n >= 0 {
-        putln(&cwd[..n as usize]);
-        set_status(0);
-    } else {
-        putln(b"pwd: error");
-        set_status(1);
-    }
-}
-
 fn builtin_cd(line: &[u8]) {
     let (ts, te) = if line.len() > 2 {
         trim(&line[2..], 0, line.len() - 2)
@@ -852,77 +1053,46 @@ fn prompt_bytes(out: &mut [u8]) -> usize {
     let mut o = 0;
     unsafe {
         if USER_LEN > 0 {
-            let u = &(&*core::ptr::addr_of!(USER_BUF))[..USER_LEN];
-            if o + u.len() + 1 <= out.len() {
-                out[o..o + u.len()].copy_from_slice(u);
-                o += u.len();
-                out[o] = b'@';
-                o += 1;
-            }
+            let u = sub(&*core::ptr::addr_of!(USER_BUF), 0, USER_LEN);
+            o += bcopy(out, o, u);
+            o += bcopy(out, o, b"@");
         }
     }
-
+    o += bcopy(out, o, b"EspressoOS:");
     let cn = getcwd(&mut cwd);
     if cn == 1 && cwd[0] == b'/' {
-        let p = b"EspressoOS:~$ ";
-        if o + p.len() <= out.len() {
-            out[o..o + p.len()].copy_from_slice(p);
-            o += p.len();
-        }
+        o += bcopy(out, o, b"~");
     } else if cn > 0 {
-        let p1 = b"EspressoOS:";
-        let s = &cwd[..cn as usize];
-        let p2 = b"$ ";
-        if o + p1.len() + s.len() + p2.len() <= out.len() {
-            out[o..o + p1.len()].copy_from_slice(p1);
-            o += p1.len();
-            out[o..o + s.len()].copy_from_slice(s);
-            o += s.len();
-            out[o..o + p2.len()].copy_from_slice(p2);
-            o += p2.len();
-        }
+        o += bcopy(out, o, sub(&cwd, 0, cn as usize));
     } else {
-        let p = b"EspressoOS:?$ ";
-        if o + p.len() <= out.len() {
-            out[o..o + p.len()].copy_from_slice(p);
-            o += p.len();
-        }
+        o += bcopy(out, o, b"?");
     }
+    o += bcopy(out, o, b"$ ");
     o
 }
 
 fn print_prompt() {
     let mut buf = [0u8; 128];
     let n = prompt_bytes(&mut buf);
-    puts(&buf[..n]);
+    puts(sub(&buf, 0, n));
 }
 
 fn redraw_line(buf: &[u8], len: usize, pos: usize) {
     let mut scratch = [0u8; 384];
     let mut o = 0;
-    scratch[o] = b'\r';
-    o += 1;
+    o += bcopy(&mut scratch, o, b"\r");
     o += prompt_bytes(&mut scratch[o..]);
-    if len > 0 {
-        let chunk_len = len.min(LINE).min(scratch.len().saturating_sub(o + 24));
-        scratch[o..o + chunk_len].copy_from_slice(&buf[..chunk_len]);
-        o += chunk_len;
-    }
-    scratch[o..o + 3].copy_from_slice(b"\x1b[K");
-    o += 3;
-
+    let chunk = len.min(LINE).min(scratch.len().saturating_sub(o + 24));
+    o += bcopy(&mut scratch, o, sub(buf, 0, chunk));
+    o += bcopy(&mut scratch, o, b"\x1b[K");
     if pos < len {
-        let back = len - pos;
         let mut num_buf = [0u8; 16];
-        let bbytes = fmt_usize(back, &mut num_buf);
-        scratch[o..o + 2].copy_from_slice(b"\x1b[");
-        o += 2;
-        scratch[o..o + bbytes.len()].copy_from_slice(bbytes);
-        o += bbytes.len();
-        scratch[o] = b'D';
-        o += 1;
+        let bbytes = fmt_usize(len - pos, &mut num_buf);
+        o += bcopy(&mut scratch, o, b"\x1b[");
+        o += bcopy(&mut scratch, o, bbytes);
+        o += bcopy(&mut scratch, o, b"D");
     }
-    puts(&scratch[..o]);
+    puts(sub(&scratch, 0, o));
 }
 
 fn try_read_byte() -> Option<u8> {
@@ -939,11 +1109,6 @@ fn try_read_byte() -> Option<u8> {
     }
 }
 
-const BUILTINS: &[&[u8]] = &[
-    b"help", b"clear", b"exit", b"cd", b"pwd", b"sudo", b"export", b"unset", b"source",
-    b"history", b"true", b"false",
-];
-
 fn rfind_slash(b: &[u8]) -> Option<usize> {
     let mut i = b.len();
     while i > 0 {
@@ -956,109 +1121,71 @@ fn rfind_slash(b: &[u8]) -> Option<usize> {
 }
 
 fn handle_tab_completion(buf: &mut [u8], len: &mut usize, pos: &mut usize) {
-    let dir_buf = unsafe { &mut *core::ptr::addr_of_mut!(DIR_BUF) };
     let mut idx = *pos;
     while idx > 0 && buf[idx - 1] != b' ' {
         idx -= 1;
     }
     let word_start = idx;
     let mut pfx_copy = [0u8; 64];
-    let plen = (*pos - word_start).min(64);
-    pfx_copy[..plen].copy_from_slice(&buf[word_start..word_start + plen]);
-    let prefix = &pfx_copy[..plen];
-
-    let mut matches: [(&[u8], &[u8]); 24] = [(&[], &[]); 24];
-    let mut match_count = 0usize;
-
-    if word_start == 0 && rfind_slash(prefix).is_none() {
-        for &b in BUILTINS {
-            if b.starts_with(prefix) && match_count < 24 {
-                matches[match_count] = (b, b" ");
-                match_count += 1;
-            }
-        }
-        let n = readdir("/bin", dir_buf);
-        if n > 0 {
-            let limit = n as usize;
-            let mut p = 0;
-            while p + 11 <= limit {
-                let nl = u16::from_le_bytes([dir_buf[p + 9], dir_buf[p + 10]]) as usize;
-                p += 11;
-                if p + nl > limit {
-                    break;
-                }
-                let name = &dir_buf[p..p + nl];
-                if name.starts_with(prefix) && match_count < 24 {
-                    let mut exists = false;
-                    for k in 0..match_count {
-                        if matches[k].0 == name {
-                            exists = true;
-                            break;
-                        }
-                    }
-                    if !exists {
-                        matches[match_count] = (name, b" ");
-                        match_count += 1;
-                    }
-                }
-                p += nl;
-            }
-        }
+    let plen = bcopy(&mut pfx_copy, 0, sub(buf, word_start, *pos));
+    let prefix = sub(&pfx_copy, 0, plen);
+    let (dir_str, file_pfx) = if word_start == 0 && rfind_slash(prefix).is_none() {
+        ("/bin", prefix)
     } else {
-        let (dir_b, file_pfx) = match rfind_slash(prefix) {
-            Some(sp) => (&prefix[..sp + 1], &prefix[sp + 1..]),
-            None => (&b"."[..], prefix),
-        };
-        let dstr = ascii_str(if dir_b.is_empty() { b"." } else { dir_b }).unwrap_or(".");
-        let n = readdir(dstr, dir_buf);
-        if n > 0 {
-            let limit = n as usize;
-            let mut p = 0;
-            while p + 11 <= limit {
-                let kind = dir_buf[p + 8];
-                let nl = u16::from_le_bytes([dir_buf[p + 9], dir_buf[p + 10]]) as usize;
-                p += 11;
-                if p + nl > limit {
-                    break;
-                }
-                let name = &dir_buf[p..p + nl];
-                if name != b"." && name != b".." && name.starts_with(file_pfx) && match_count < 24 {
-                    matches[match_count] = (name, if kind == 2 { b"/" } else { b" " });
-                    match_count += 1;
-                }
-                p += nl;
-            }
+        match rfind_slash(prefix) {
+            Some(sp) => (ascii_str(sub(prefix, 0, sp + 1)).unwrap_or("."), sub(prefix, sp + 1, prefix.len())),
+            None => (".", prefix),
         }
-    }
+    };
 
-    if match_count == 1 {
-        let (name, suff) = matches[0];
-        let sub_pfx = if word_start != 0 {
-            match rfind_slash(prefix) {
-                Some(sp) => &prefix[sp + 1..],
-                None => prefix,
-            }
-        } else {
-            prefix
-        };
-        if name.len() >= sub_pfx.len() {
-            let comp = &name[sub_pfx.len()..];
-            let add = comp.len() + suff.len();
-            if *len + add <= buf.len() {
-                buf.copy_within(*pos..*len, *pos + add);
-                buf[*pos..*pos + comp.len()].copy_from_slice(comp);
-                buf[*pos + comp.len()..*pos + add].copy_from_slice(suff);
-                *len += add;
-                *pos += add;
-                redraw_line(buf, *len, *pos);
-            }
+    let dbuf = unsafe { &mut *core::ptr::addr_of_mut!(DIR_BUF) };
+    let n = readdir(dir_str, dbuf);
+    if n <= 0 {
+        return;
+    }
+    let limit = n as usize;
+    let mut p = 0usize;
+    let mut first_match: &[u8] = &[];
+    let mut first_kind = 0u8;
+    let mut count = 0usize;
+    while p + 11 <= limit {
+        let kind = dbuf[p + 8];
+        let nl = u16::from_le_bytes([dbuf[p + 9], dbuf[p + 10]]) as usize;
+        p += 11;
+        if p + nl > limit {
+            break;
         }
-    } else if match_count > 1 {
-        putln(b"");
-        for k in 0..match_count {
-            puts(matches[k].0);
-            puts(b"  ");
+        let name = sub(dbuf, p, p + nl);
+        if name != b"." && name != b".." && name.starts_with(file_pfx) {
+            if count == 0 {
+                first_match = name;
+                first_kind = kind;
+            } else {
+                if count == 1 {
+                    putln(b"");
+                    puts(first_match);
+                    puts(b"  ");
+                }
+                puts(name);
+                puts(b"  ");
+            }
+            count += 1;
         }
+        p += nl;
+    }
+    if count == 1 && first_match.len() >= file_pfx.len() {
+        let comp = sub(first_match, file_pfx.len(), first_match.len());
+        let suff: &[u8] = if dir_str != "/bin" && first_kind == 2 { b"/" } else { b" " };
+        let add = comp.len() + suff.len();
+        if *len + add <= buf.len() {
+            bshift(buf, *pos, *pos + add, *len - *pos);
+            let c1 = bcopy(buf, *pos, comp);
+            let _ = bcopy(buf, *pos + c1, suff);
+            *len += add;
+            *pos += add;
+            redraw_line(buf, *len, *pos);
+        }
+    } else if count > 1 {
         putln(b"");
         redraw_line(buf, *len, *pos);
     }
@@ -1088,7 +1215,7 @@ fn read_line(buf: &mut [u8]) -> usize {
                     return len;
                 }
                 0x08 | 0x7f if pos > 0 => {
-                    buf.copy_within(pos..len, pos - 1);
+                    bshift(buf, pos, pos - 1, len - pos);
                     len -= 1;
                     pos -= 1;
                     dirty = true;
@@ -1103,26 +1230,13 @@ fn read_line(buf: &mut [u8]) -> usize {
                     dirty = true;
                 }
                 0x15 if pos > 0 => {
-                    buf.copy_within(pos..len, 0);
+                    bshift(buf, pos, 0, len - pos);
                     len -= pos;
                     pos = 0;
                     dirty = true;
                 }
                 0x0b if pos < len => {
                     len = pos;
-                    dirty = true;
-                }
-                0x17 if pos > 0 => {
-                    let mut wstart = pos;
-                    while wstart > 0 && buf[wstart - 1] == b' ' {
-                        wstart -= 1;
-                    }
-                    while wstart > 0 && buf[wstart - 1] != b' ' {
-                        wstart -= 1;
-                    }
-                    buf.copy_within(pos..len, wstart);
-                    len -= pos - wstart;
-                    pos = wstart;
                     dirty = true;
                 }
                 0x0c => {
@@ -1134,7 +1248,7 @@ fn read_line(buf: &mut [u8]) -> usize {
                         putln(b"exit");
                         return usize::MAX;
                     } else if pos < len {
-                        buf.copy_within(pos + 1..len, pos);
+                        bshift(buf, pos + 1, pos, len - (pos + 1));
                         len -= 1;
                         dirty = true;
                     }
@@ -1154,29 +1268,25 @@ fn read_line(buf: &mut [u8]) -> usize {
                                     let min_idx = HISTORY_COUNT.saturating_sub(HISTORY_MAX);
                                     if history_idx > min_idx {
                                         if history_idx == HISTORY_COUNT {
-                                            draft_buf[..len].copy_from_slice(&buf[..len]);
-                                            draft_len = len;
+                                            draft_len = bcopy(&mut draft_buf, 0, sub(buf, 0, len));
                                         }
                                         history_idx -= 1;
                                         let h_idx = history_idx % HISTORY_MAX;
-                                        let h_len = HISTORY_LENS[h_idx];
-                                        buf[..h_len].copy_from_slice(&HISTORY_BUF[h_idx][..h_len]);
-                                        len = h_len;
-                                        pos = h_len;
+                                        len = bcopy(buf, 0, sub(&HISTORY_BUF[h_idx], 0, HISTORY_LENS[h_idx]));
+                                        pos = len;
                                         dirty = true;
                                     }
                                 }
                                 b'B' if history_idx < HISTORY_COUNT => {
                                     history_idx += 1;
-                                    let (src, slen): (&[u8], usize) = if history_idx == HISTORY_COUNT {
-                                        (&draft_buf, draft_len)
+                                    let src: &[u8] = if history_idx == HISTORY_COUNT {
+                                        sub(&draft_buf, 0, draft_len)
                                     } else {
                                         let h_idx = history_idx % HISTORY_MAX;
-                                        (&HISTORY_BUF[h_idx], HISTORY_LENS[h_idx])
+                                        sub(&HISTORY_BUF[h_idx], 0, HISTORY_LENS[h_idx])
                                     };
-                                    buf[..slen].copy_from_slice(&src[..slen]);
-                                    len = slen;
-                                    pos = slen;
+                                    len = bcopy(buf, 0, src);
+                                    pos = len;
                                     dirty = true;
                                 }
                                 b'C' if pos < len => {
@@ -1187,23 +1297,13 @@ fn read_line(buf: &mut [u8]) -> usize {
                                     pos -= 1;
                                     dirty = true;
                                 }
-                                b'H' | b'1' => {
-                                    if code == b'1' { let _ = try_read_byte(); }
+                                b'H' => {
                                     pos = 0;
                                     dirty = true;
                                 }
-                                b'F' | b'4' => {
-                                    if code == b'4' { let _ = try_read_byte(); }
+                                b'F' => {
                                     pos = len;
                                     dirty = true;
-                                }
-                                b'3' => {
-                                    let _ = try_read_byte();
-                                    if pos < len {
-                                        buf.copy_within(pos + 1..len, pos);
-                                        len -= 1;
-                                        dirty = true;
-                                    }
                                 }
                                 _ => {}
                             }
@@ -1217,7 +1317,7 @@ fn read_line(buf: &mut [u8]) -> usize {
                         pos += 1;
                         let _ = write(1, &[ch]);
                     } else {
-                        buf.copy_within(pos..len, pos + 1);
+                        bshift(buf, pos, pos + 1, len - pos);
                         buf[pos] = ch;
                         len += 1;
                         pos += 1;
@@ -1443,7 +1543,7 @@ fn run_stages(buf: &mut [u8], stages: &[(usize, usize)], is_bg: bool) {
     for i in 0..n {
         let (a, b) = stages[i];
         let mut clean = [0u8; LINE + 1];
-        clean[a..b].copy_from_slice(&buf[a..b]);
+        let _ = bcopy(&mut clean, a, sub(buf, a, b));
         let spec = extract_redirs(buf, &mut clean, a, b);
 
         let mut in_rfd = -1i32;
@@ -1581,64 +1681,30 @@ fn run_stages(buf: &mut [u8], stages: &[(usize, usize)], is_bg: bool) {
 }
 
 fn print_help() {
-    putln(b"EspressoOS shell builtins: help clear cd pwd export unset source history exit");
-    putln(b"Operators: ;  &&  ||  &  |  <  >  >>  2>  2>&1  $VAR  $?  $$");
-    putln(b"Programs in /bin:");
-    let buf = unsafe { &mut *core::ptr::addr_of_mut!(DIR_BUF) };
-    let n = readdir("/bin", buf);
-    if n <= 0 {
-        return;
-    }
-    let mut pos = 0;
-    let limit = n as usize;
-    let mut col = 0usize;
-    while pos + 11 <= limit {
-        let nl = u16::from_le_bytes([buf[pos + 9], buf[pos + 10]]) as usize;
-        pos += 11;
-        if pos + nl > limit {
-            break;
-        }
-        let name = &buf[pos..pos + nl];
-        if name != b"." && name != b".." {
-            puts(b"  ");
-            puts(name);
-            let pad = 12usize.saturating_sub(nl);
-            for _ in 0..pad {
-                puts(b" ");
-            }
-            col += 1;
-            if col == 5 {
-                putln(b"");
-                col = 0;
-            }
-        }
-        pos += nl;
-    }
-    if col != 0 {
-        putln(b"");
-    }
+    putln(b"EspressoOS /bin/sh builtins: help clear cd export unset umask source history if for while exit");
+    putln(b"Operators: ; && || & | < > >> 2> 2>&1 $VAR ${VAR} $? $$  (run 'ls /bin' for all commands)");
 }
 
 fn resolve_path<'a>(cmd: &str, out_buf: &'a mut [u8]) -> &'a str {
     let cb = cmd.as_bytes();
     let (s, e) = trim(cb, 0, cb.len());
-    let cb = &cb[s..e];
+    let cb = sub(cb, s, e);
     if cb.is_empty() {
         return "";
     }
     if rfind_slash(cb).is_some() {
         if cb.len() < out_buf.len() {
-            out_buf[..cb.len()].copy_from_slice(cb);
-            ascii_str(&out_buf[..cb.len()]).unwrap_or("")
+            let n = bcopy(out_buf, 0, cb);
+            ascii_str(sub(out_buf, 0, n)).unwrap_or("")
         } else {
             ""
         }
     } else {
         let p = b"/bin/";
         if p.len() + cb.len() < out_buf.len() {
-            out_buf[..p.len()].copy_from_slice(p);
-            out_buf[p.len()..p.len() + cb.len()].copy_from_slice(cb);
-            ascii_str(&out_buf[..p.len() + cb.len()]).unwrap_or("")
+            let n1 = bcopy(out_buf, 0, p);
+            let n2 = bcopy(out_buf, n1, cb);
+            ascii_str(sub(out_buf, 0, n1 + n2)).unwrap_or("")
         } else {
             ""
         }

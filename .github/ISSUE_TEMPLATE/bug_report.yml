@@ -1,0 +1,96 @@
+name: Bug report
+description: Report a reproducible defect in the EspressoOS kernel, drivers, filesystems, or userland.
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing issues before submitting.
+        Do not include real Wi-Fi credentials (`wifi_credentials.rs`), SSH private keys, raw NVS dumps, or unredacted passwords.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected subsystem
+      options:
+        - Kernel scheduler, processes, or signals
+        - Syscall ABI or CPU trap handler
+        - Memory management, PSRAM-Exec, or PMS
+        - VFS or filesystems (EspFs, LittleFs, RamFs, ProcFs, SysFs, DevFs)
+        - Wi-Fi, BLE, or TCP/IP stack (esp-wifi / smoltcp)
+        - SSH-2.0 server or authentication (/dev/passwd)
+        - Hardware device drivers (UART, GPIO, I2C, SPI, PWM, ADC, WDT, SHA, Power, FB)
+        - OTA partitions or CoreDump (ECDP)
+        - Userland shell (/bin/sh) or Micro-Systemd (init / systemctl)
+        - Userland POSIX / LFS utilities (/bin/*)
+        - Build system (kernel/build.rs) or host tests (tools/)
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: project_version
+    attributes:
+      label: EspressoOS revision
+      description: Release tag or commit SHA.
+    validations:
+      required: true
+  - type: input
+    id: hardware_board
+    attributes:
+      label: Hardware board and flash/PSRAM configuration
+      placeholder: e.g. ESP32-S3-WROOM-1-N16R8 (rev v0.2, 16 MB Flash, 8 MB Octal PSRAM) or host-only build
+    validations:
+      required: true
+  - type: input
+    id: build_profile
+    attributes:
+      label: Build profile and feature flags
+      placeholder: e.g. cargo build --release (default) or --features "smp pms"
+  - type: input
+    id: host_environment
+    attributes:
+      label: Host OS and toolchain
+      placeholder: e.g. Windows 11 / Ubuntu 24.04, rustc esp xtensa-esp32s3-none-elf, espflash 3.3.0
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem summary
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce using synthetic credentials/data
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Serial console, SSH, coredumpctl, or compiler output
+      description: Redact Wi-Fi SSIDs/passphrases, SSH keys, passwords, and private network details.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Safety checks
+      options:
+        - label: I searched existing issues.
+          required: true
+        - label: I used synthetic or anonymized credentials and network data.
+          required: true
+        - label: I removed Wi-Fi passphrases, private keys, NVS secrets, and personal data.
+          required: true

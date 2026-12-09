@@ -1,0 +1,92 @@
+name: POSIX / LFS compatibility or hardware fidelity
+description: Report a discrepancy in POSIX / Linux From Scratch semantics or ESP32-S3 NOMMU adaptation.
+title: "[POSIX/LFS]: "
+labels:
+  - posix-compatibility
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Review `docs/COMPATIBILITY.md` first to verify whether a capability is intentionally excluded due to ESP32-S3 NOMMU / 16 KB slot limits (e.g. `fork()` COW paging, dynamic `.so` `ld.so`, `cgroups`).
+        Use only synthetic files, usernames, and credentials in examples.
+  - type: dropdown
+    id: domain
+    attributes:
+      label: Compatibility domain
+      options:
+        - FHS / LFS directory hierarchy and symlinks
+        - Syscall ABI or errno semantics
+        - VFS permissions (UID/GID, mode, umask, sticky bit, chroot, flock)
+        - ProcFs / SysFs / DevFs node format
+        - POSIX shell (/bin/sh) syntax, redirection, pipelines, or job control
+        - Micro-Systemd (init, systemctl, journalctl, tmpfiles, coredumpctl)
+        - Coreutils, text processing, or compression (sed, awk, gzip, tar, etc.)
+        - User and credential management (passwd, su, login, useradd, usermod)
+        - Networking or socket utilities (ss, netstat, ping, curl, sntp, httpd)
+        - ELF32 loader, relocation (ESPF), or binary inspection (readelf, size, pkg)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: project_version
+    attributes:
+      label: EspressoOS revision or commit SHA
+    validations:
+      required: true
+  - type: dropdown
+    id: execution_surface
+    attributes:
+      label: Where does the discrepancy occur?
+      options:
+        - Kernel (syscall / VFS / driver)
+        - Userland utility or /bin/sh
+        - Both kernel and userland
+        - Documentation vs implementation mismatch
+        - Not yet determined
+    validations:
+      required: true
+  - type: input
+    id: affected_target
+    attributes:
+      label: Affected binary, syscall, or VFS path
+      placeholder: e.g. /bin/awk, Syscall::Rename (38), /proc/<pid>/maps
+  - type: textarea
+    id: specification_reference
+    attributes:
+      label: POSIX, Linux From Scratch 13.1, or man-page reference
+      description: Specify standard section, LFS chapter/program, or man page (e.g. IEEE Std 1003.1, LFS 13.1 Ch. 8).
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected POSIX / LFS behavior (within ESP32-S3 NOMMU constraints)
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual EspressoOS behavior
+    validations:
+      required: true
+  - type: textarea
+    id: minimal_example
+    attributes:
+      label: Minimal shell commands or synthetic input
+      description: Use fictional usernames, paths, and synthetic test data only.
+      render: sh
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps and observed output
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Data and hardware-scope confirmation
+      options:
+        - label: I checked docs/COMPATIBILITY.md for documented ESP32-S3 NOMMU hardware limits.
+          required: true
+        - label: All examples and logs use synthetic data with no real credentials or keys.
+          required: true

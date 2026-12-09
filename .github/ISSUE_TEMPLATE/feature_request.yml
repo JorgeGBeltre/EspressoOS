@@ -1,0 +1,68 @@
+name: Feature request
+description: Propose a hardware-feasible enhancement to the EspressoOS kernel, drivers, or userland.
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For substantial syscall ABI, filesystem, or architectural changes, consider opening a discussion first.
+        Ensure proposals account for ESP32-S3 physical constraints (NOMMU, 512 KB SRAM, 8 MB Octal PSRAM, 16 KB PSRAM-Exec slots).
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What limitation or developer/system workflow would this address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Project area
+      multiple: true
+      options:
+        - Kernel scheduler, processes, or signals
+        - Syscall ABI or userland libc
+        - Memory management or PSRAM-Exec
+        - VFS or flash filesystems (EspFs / LittleFs)
+        - ProcFs / SysFs / DevFs observability
+        - Networking (Wi-Fi, BLE, TCP/IP, SSH-2.0)
+        - Hardware peripheral drivers (/dev/* ioctl)
+        - Micro-Systemd service supervision
+        - Shell (/bin/sh) or POSIX / LFS userland utilities
+        - OTA, CoreDump, or build/flash tooling
+        - Documentation or host test suite
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: technical_reference
+    attributes:
+      label: POSIX, Linux From Scratch, RFC, or ESP32-S3 TRM reference
+      description: Cite the relevant specification, manual page, RFC, or Espressif Technical Reference Manual section if applicable.
+  - type: textarea
+    id: hardware_feasibility
+    attributes:
+      label: NOMMU and resource budget assessment
+      description: How does this fit within flat NOMMU addressing, 16 KB ITEXT/UDATA userland slots, and flash/heap budgets?
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: Compatibility and storage impact
+      description: Could this affect syscall numbers (0..=49), ioctl structs, EspFs/LittleFs/NVS records, or partitions.csv?
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Safety checks
+      options:
+        - label: I searched existing issues and documentation (README.md and docs/).
+          required: true
+        - label: This request contains no real Wi-Fi credentials, private keys, or secrets.
+          required: true

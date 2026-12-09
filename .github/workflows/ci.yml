@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   build-and-test:
-    name: Validar, Fusionar y Etiquetar EspressoOS
+    name: Compilar, Probar, Fusionar y Etiquetar EspressoOS
     runs-on: ubuntu-latest
     if: >-
       github.event_name == 'pull_request' ||
@@ -48,6 +48,42 @@ jobs:
       - name: Regenerar y validar tabla de particiones
         run: python tools/partition-gen/partition_gen.py
 
+      - name: Instalar toolchain Rust Xtensa (esp32s3)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cargo/bin"
+          curl -fsSL "https://github.com/esp-rs/espup/releases/download/v0.19.0/espup-x86_64-unknown-linux-gnu" \
+            -o "$HOME/.cargo/bin/espup"
+          chmod +x "$HOME/.cargo/bin/espup"
+          "$HOME/.cargo/bin/espup" install --targets esp32s3 --log-level info --export-file "$HOME/export-esp.sh"
+
+      - name: Compilar Firmware Xtensa ESP32-S3 y verificar features SMP + PMS
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          # shellcheck disable=SC1091
+          . "$HOME/export-esp.sh"
+
+          cp kernel/src/wifi_credentials.rs.example kernel/src/wifi_credentials.rs
+          cargo build --release
+          cargo check --release --features "smp pms"
+
+          mkdir -p ci-artifacts
+          cp target/xtensa-esp32s3-none-elf/release/kernel ci-artifacts/kernel.elf
+          cp partitions.bin ci-artifacts/partitions.bin
+          cp partitions.csv ci-artifacts/partitions.csv
+
+      - name: Subir artefactos compilados para Release
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: espressoos-ci-build
+          path: ci-artifacts/
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Fusionar a main y crear tag incremental automático
         id: autotag
         if: github.event_name != 'pull_request'
@@ -59,6 +95,8 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+          # Restore any sanitized tracked files before switching branches
+          git checkout -- .
           git fetch origin --tags --force
 
           $versionPair = (& pwsh -NoProfile -File ./tools/next-version.ps1).Trim()
@@ -94,7 +132,7 @@ jobs:
           "release_tag=$nextTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
   publish-release:
-    name: Compilar Firmware ESP32-S3 y Publicar GitHub Release
+    name: Empaquetar Imagen Flashable y Publicar GitHub Release
     needs: build-and-test
     if: github.event_name != 'pull_request' && needs.build-and-test.outputs.release_tag != ''
     permissions:
@@ -103,3 +141,4 @@ jobs:
     with:
       version: ${{ needs.build-and-test.outputs.release_version }}
       tag: ${{ needs.build-and-test.outputs.release_tag }}
+      use_ci_artifact: true

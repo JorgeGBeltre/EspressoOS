@@ -2,6 +2,7 @@
 /target
 **/target
 /release-dist/
+/ci-artifacts/
 
 # Artefactos de imagen/particiones generados
 *.bin

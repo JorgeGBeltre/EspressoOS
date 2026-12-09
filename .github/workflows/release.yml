@@ -7,27 +7,32 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Semantic version to package (e.g. 0.0.8)'
+        description: 'Semantic version to package (e.g. 0.0.9)'
         required: true
-        default: '0.0.8'
+        default: '0.0.9'
   workflow_call:
     inputs:
       version:
-        description: 'Semantic version to package (e.g. 0.0.8)'
+        description: 'Semantic version to package (e.g. 0.0.9)'
         required: true
         type: string
       tag:
-        description: 'Git tag ref to check out and publish (e.g. v0.0.8)'
+        description: 'Git tag ref to check out and publish (e.g. v0.0.9)'
         required: false
         default: ''
         type: string
+      use_ci_artifact:
+        description: 'Reuse prebuilt kernel ELF artifact from caller CI run'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
 
 jobs:
   build-and-release:
-    name: Test, Build ESP32-S3 Firmware & Publish GitHub Release
+    name: Package ESP32-S3 Firmware & Publish GitHub Release
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -56,56 +61,71 @@ jobs:
           "RELEASE_TAG=v$raw" | Out-File -FilePath $env:GITHUB_ENV -Append
           "IS_PRERELEASE=$isPrerelease" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Setup Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Run Host Unit Tests & Partition Table Generator
-        run: |
-          python tools/tests/run_all.py
-          python tools/partition-gen/partition_gen.py
-
-      - name: Install Espressif Xtensa Rust Toolchain & espflash 3.3.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install espflash 3.3.0
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.cargo/bin"
-
-          curl -fsSL "https://github.com/esp-rs/espup/releases/download/v0.19.0/espup-x86_64-unknown-linux-gnu" \
-            -o "$HOME/.cargo/bin/espup"
-          chmod +x "$HOME/.cargo/bin/espup"
-
-          "$HOME/.cargo/bin/espup" install --targets esp32s3 --log-level info --export-file "$HOME/export-esp.sh"
-
           curl -fsSL "https://github.com/esp-rs/espflash/releases/download/v3.3.0/espflash-x86_64-unknown-linux-gnu.zip" \
             -o /tmp/espflash.zip
           unzip -o /tmp/espflash.zip -d "$HOME/.cargo/bin"
           chmod +x "$HOME/.cargo/bin/espflash"
           rm -f /tmp/espflash.zip
 
-      - name: Build EspressoOS Firmware & Package Release Artifacts
+      - name: Download Prebuilt Firmware Artifact from CI
+        if: inputs.use_ci_artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: espressoos-ci-build
+          path: ci-artifacts/
+
+      - name: Setup Python 3.12 (Standalone Release Build)
+        if: ${{ !inputs.use_ci_artifact }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test & Compile Firmware from Source (Standalone Release Build)
+        if: ${{ !inputs.use_ci_artifact }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          python tools/tests/run_all.py
+          python tools/partition-gen/partition_gen.py
+
+          mkdir -p "$HOME/.cargo/bin"
+          curl -fsSL "https://github.com/esp-rs/espup/releases/download/v0.19.0/espup-x86_64-unknown-linux-gnu" \
+            -o "$HOME/.cargo/bin/espup"
+          chmod +x "$HOME/.cargo/bin/espup"
+          "$HOME/.cargo/bin/espup" install --targets esp32s3 --log-level info --export-file "$HOME/export-esp.sh"
+
           export PATH="$HOME/.cargo/bin:$PATH"
           # shellcheck disable=SC1091
           . "$HOME/export-esp.sh"
 
-          # Always sanitize fallback Wi-Fi template so public release images never embed local credentials
           cp kernel/src/wifi_credentials.rs.example kernel/src/wifi_credentials.rs
-
           cargo build --release
           cargo check --release --features "smp pms"
 
+          mkdir -p ci-artifacts
+          cp target/xtensa-esp32s3-none-elf/release/kernel ci-artifacts/kernel.elf
+          cp partitions.bin ci-artifacts/partitions.bin
+          cp partitions.csv ci-artifacts/partitions.csv
+
+      - name: Generate Flashable ESP32-S3 Images & SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+
           mkdir -p release-dist
-          ELF_PATH="target/xtensa-esp32s3-none-elf/release/kernel"
+          ELF_PATH="ci-artifacts/kernel.elf"
+          PART_CSV="ci-artifacts/partitions.csv"
           VER="${RELEASE_VERSION}"
 
           espflash save-image \
             --chip esp32s3 \
             --flash-size 16mb \
-            --partition-table partitions.csv \
+            --partition-table "${PART_CSV}" \
             --merge \
             --skip-padding \
             --skip-update-check \
@@ -115,14 +135,14 @@ jobs:
           espflash save-image \
             --chip esp32s3 \
             --flash-size 16mb \
-            --partition-table partitions.csv \
+            --partition-table "${PART_CSV}" \
             --skip-update-check \
             "${ELF_PATH}" \
             "release-dist/EspressoOS-v${VER}-esp32s3-factory.bin"
 
           cp "${ELF_PATH}" "release-dist/EspressoOS-v${VER}-esp32s3.elf"
-          cp partitions.csv "release-dist/partitions.csv"
-          cp partitions.bin "release-dist/partitions.bin"
+          cp "${PART_CSV}" "release-dist/partitions.csv"
+          cp "ci-artifacts/partitions.bin" "release-dist/partitions.bin"
 
           (
             cd release-dist

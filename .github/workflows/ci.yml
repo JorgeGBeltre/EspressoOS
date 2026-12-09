@@ -1,39 +1,105 @@
-name: CI
+name: CI/CD Pipeline - EspressoOS
+
 on:
   push:
-    branches: [develop]
+    branches:
+      - develop
+      - main
   pull_request:
-    branches: [develop]
+    branches:
+      - develop
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: espressoos-ci-release-${{ github.event_name == 'pull_request' && github.ref || 'release' }}
+  cancel-in-progress: false
+
 jobs:
-  logic-tests:
-    name: Tests
+  build-and-test:
+    name: Validar, Fusionar y Etiquetar EspressoOS
     runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'pull_request' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.actor != 'github-actions[bot]' && !contains(github.event.head_commit.message, '[skip ci]'))
+    outputs:
+      release_version: ${{ steps.autotag.outputs.release_version }}
+      release_tag: ${{ steps.autotag.outputs.release_tag }}
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Ejecutar arnés de lógica pura
-        run: python tools/tests/run_all.py
-      - name: Regenerar y validar tabla de particiones
-        run: python tools/partition-gen/partition_gen.py
-  automerge:
-    name: Auto-Merge to main
-    needs: [logic-tests]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout repository
+      - name: Clonar repositorio completo con tags
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Merge develop into main and push
-        if: github.event_name == 'push' && github.ref_name == 'develop'
+
+      - name: Configurar Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Ejecutar suite de pruebas lógicas
+        run: python tools/tests/run_all.py
+
+      - name: Regenerar y validar tabla de particiones
+        run: python tools/partition-gen/partition_gen.py
+
+      - name: Fusionar a main y crear tag incremental automático
+        id: autotag
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          REF_NAME: ${{ github.ref_name }}
         run: |
+          $ErrorActionPreference = "Stop"
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout main
-          git merge --no-ff develop -m "Auto-merge develop to main"
-          git push origin main
+
+          git fetch origin --tags --force
+
+          $versionPair = (& pwsh -NoProfile -File ./tools/next-version.ps1).Trim()
+          $parts = $versionPair -split '\|'
+          if ($parts.Length -ne 2) {
+            throw "Unexpected output from next-version.ps1: '$versionPair'"
+          }
+          $nextVersion = $parts[0]
+          $nextTag = $parts[1]
+
+          git checkout -B main origin/main
+
+          if ($env:REF_NAME -eq "develop") {
+            $aheadCount = [int](& git rev-list --count main..origin/develop)
+            if ($aheadCount -gt 0) {
+              git merge --no-ff origin/develop -m "Auto-merge develop to main ($nextTag) [skip ci]"
+            }
+          }
+
+          $existingHeadTags = @(& git tag --points-at HEAD) | Where-Object { $_ -match '^v[0-9]+\.[0-9]+\.[0-9]+$' }
+          if ($existingHeadTags.Count -gt 0) {
+            Write-Host "HEAD on main already carries stable tag(s): $($existingHeadTags -join ', '). Skipping duplicate tag."
+            "release_version=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "release_tag=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+
+          git tag -a "$nextTag" -m "Release $nextTag"
+          git push origin main "refs/tags/$nextTag"
+
+          Write-Host "Created and pushed incremental tag $nextTag (version $nextVersion)."
+          "release_version=$nextVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "release_tag=$nextTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+  publish-release:
+    name: Compilar Firmware ESP32-S3 y Publicar GitHub Release
+    needs: build-and-test
+    if: github.event_name != 'pull_request' && needs.build-and-test.outputs.release_tag != ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      version: ${{ needs.build-and-test.outputs.release_version }}
+      tag: ${{ needs.build-and-test.outputs.release_tag }}

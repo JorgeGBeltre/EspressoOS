@@ -1,0 +1,174 @@
+name: Release Firmware (GitHub Releases + SHA-256)
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Semantic version to package (e.g. 0.0.8)'
+        required: true
+        default: '0.0.8'
+  workflow_call:
+    inputs:
+      version:
+        description: 'Semantic version to package (e.g. 0.0.8)'
+        required: true
+        type: string
+      tag:
+        description: 'Git tag ref to check out and publish (e.g. v0.0.8)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Test, Build ESP32-S3 Firmware & Publish GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Resolve Release Version & Tag
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+            $raw = $env:INPUT_VERSION.Trim().TrimStart('v', 'V')
+          } else {
+            $raw = $env:REF_NAME.Trim().TrimStart('v', 'V')
+          }
+          if ($raw -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$') {
+            throw "Invalid semantic version '$raw'."
+          }
+          $isPrerelease = if ($raw -match '-') { "true" } else { "false" }
+          "RELEASE_VERSION=$raw" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RELEASE_TAG=v$raw" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "IS_PRERELEASE=$isPrerelease" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Host Unit Tests & Partition Table Generator
+        run: |
+          python tools/tests/run_all.py
+          python tools/partition-gen/partition_gen.py
+
+      - name: Install Espressif Xtensa Rust Toolchain & espflash 3.3.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cargo/bin"
+
+          curl -fsSL "https://github.com/esp-rs/espup/releases/download/v0.19.0/espup-x86_64-unknown-linux-gnu" \
+            -o "$HOME/.cargo/bin/espup"
+          chmod +x "$HOME/.cargo/bin/espup"
+
+          "$HOME/.cargo/bin/espup" install --targets esp32s3 --log-level info --export-file "$HOME/export-esp.sh"
+
+          curl -fsSL "https://github.com/esp-rs/espflash/releases/download/v3.3.0/espflash-x86_64-unknown-linux-gnu.zip" \
+            -o /tmp/espflash.zip
+          unzip -o /tmp/espflash.zip -d "$HOME/.cargo/bin"
+          chmod +x "$HOME/.cargo/bin/espflash"
+          rm -f /tmp/espflash.zip
+
+      - name: Build EspressoOS Firmware & Package Release Artifacts
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          # shellcheck disable=SC1091
+          . "$HOME/export-esp.sh"
+
+          # Always sanitize fallback Wi-Fi template so public release images never embed local credentials
+          cp kernel/src/wifi_credentials.rs.example kernel/src/wifi_credentials.rs
+
+          cargo build --release
+          cargo check --release --features "smp pms"
+
+          mkdir -p release-dist
+          ELF_PATH="target/xtensa-esp32s3-none-elf/release/kernel"
+          VER="${RELEASE_VERSION}"
+
+          espflash save-image \
+            --chip esp32s3 \
+            --flash-size 16mb \
+            --partition-table partitions.csv \
+            --merge \
+            --skip-padding \
+            --skip-update-check \
+            "${ELF_PATH}" \
+            "release-dist/EspressoOS-v${VER}-esp32s3-merged.bin"
+
+          espflash save-image \
+            --chip esp32s3 \
+            --flash-size 16mb \
+            --partition-table partitions.csv \
+            --skip-update-check \
+            "${ELF_PATH}" \
+            "release-dist/EspressoOS-v${VER}-esp32s3-factory.bin"
+
+          cp "${ELF_PATH}" "release-dist/EspressoOS-v${VER}-esp32s3.elf"
+          cp partitions.csv "release-dist/partitions.csv"
+          cp partitions.bin "release-dist/partitions.bin"
+
+          (
+            cd release-dist
+            sha256sum \
+              "EspressoOS-v${VER}-esp32s3-merged.bin" \
+              "EspressoOS-v${VER}-esp32s3-factory.bin" \
+              "EspressoOS-v${VER}-esp32s3.elf" \
+              "partitions.csv" \
+              "partitions.bin" > SHA256SUMS.txt
+          )
+
+      - name: Verify Release Artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:RELEASE_VERSION
+          $required = @(
+            "release-dist/EspressoOS-v$ver-esp32s3-merged.bin",
+            "release-dist/EspressoOS-v$ver-esp32s3-factory.bin",
+            "release-dist/EspressoOS-v$ver-esp32s3.elf",
+            "release-dist/partitions.csv",
+            "release-dist/partitions.bin",
+            "release-dist/SHA256SUMS.txt"
+          )
+          foreach ($path in $required) {
+            if (-not (Test-Path $path)) {
+              throw "Missing release artifact: $path"
+            }
+            if ((Get-Item $path).Length -le 0) {
+              throw "Empty release artifact: $path"
+            }
+          }
+          Write-Host "Generated SHA256SUMS.txt:"
+          Get-Content "release-dist/SHA256SUMS.txt"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: EspressoOS ${{ env.RELEASE_TAG }}
+          prerelease: ${{ env.IS_PRERELEASE == 'true' }}
+          generate_release_notes: true
+          files: |
+            release-dist/EspressoOS-v${{ env.RELEASE_VERSION }}-esp32s3-merged.bin
+            release-dist/EspressoOS-v${{ env.RELEASE_VERSION }}-esp32s3-factory.bin
+            release-dist/EspressoOS-v${{ env.RELEASE_VERSION }}-esp32s3.elf
+            release-dist/partitions.csv
+            release-dist/partitions.bin
+            release-dist/SHA256SUMS.txt

@@ -1,6 +1,7 @@
 # Artefactos de compilación de Rust
 /target
 **/target
+/release-dist/
 
 # Artefactos de imagen/particiones generados
 *.bin

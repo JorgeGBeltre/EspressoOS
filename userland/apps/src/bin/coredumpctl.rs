@@ -41,7 +41,7 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         let a = unsafe { arg(argv, i) };
         if a == "-h" || a == "--help" {
             println!("Usage: coredumpctl [-r] [-1] [list | info [PID|SEQ] | clean]");
-            println!("Inspect or clear hardware crash records persisted in NOR flash (0xFF0000)");
+            println!("Inspect or clear hardware crash records persisted in the NOR flash coredump partition");
             return 0;
         } else if a == "-r" || a == "--reverse" {
             reverse = true;
@@ -69,7 +69,7 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
             return 1;
         }
         close(fd as i32);
-        println!("Cleared coredump partition (0xFF0000).");
+        println!("Cleared coredump partition.");
         return 0;
     }
 
@@ -139,7 +139,7 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         println!("     Timestamp: +{} ms since boot (Record #{})", tms, seq);
         println!("  Xtensa Cause: {} ({})", cau, cause_name(cau));
         println!("Faulting PC/SP: PC={}  SP={}  EXCVADDR={}", pc, sp, va);
-        println!("       Storage: /dev/flash (0x00FF0000 coredump partition)");
+        println!("       Storage: /dev/flash (coredump partition, see /proc/partitions)");
         return 0;
     }
 

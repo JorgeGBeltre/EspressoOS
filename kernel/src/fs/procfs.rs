@@ -912,15 +912,24 @@ RES:          0          0  Rescheduling interrupts\n",
                 )
             }
             ProcFsFile::Partitions => {
+                use crate::prelude::layout as l;
+                // #blocks are 1 KiB units, derived from the selected flash layout.
                 alloc::format!(
                     "major minor  #blocks  name\n\
-   31     0       24  nvs\n\
-   31     1        8  otadata\n\
-   31     2       60  auxlfs\n\
-   31     3     4096  factory\n\
-   31     4     4096  ota_0\n\
-   31     5     8000  storage\n\
-   31     6       64  coredump\n"
+   31     0 {:8}  nvs\n\
+   31     1 {:8}  otadata\n\
+   31     2 {:8}  auxlfs\n\
+   31     3 {:8}  factory\n\
+   31     4 {:8}  ota_0\n\
+   31     5 {:8}  storage\n\
+   31     6 {:8}  coredump\n",
+                    l::NVS_SIZE / 1024,
+                    l::OTADATA_SIZE / 1024,
+                    l::AUX_LFS_SIZE / 1024,
+                    l::FACTORY_SIZE / 1024,
+                    l::OTA0_SIZE / 1024,
+                    l::FS_SIZE / 1024,
+                    l::COREDUMP_SIZE / 1024
                 )
             }
             ProcFsFile::Crypto => {

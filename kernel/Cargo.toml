@@ -31,6 +31,8 @@ smp = []
 pms = []
 diag-ble-sync = []
 diag-32k-stack = []
+# 8 MB flash layout (partitions-8mb.csv), e.g. XIAO ESP32-S3. Default = 16 MB.
+flash-8mb = []
 
 # ============================================================================
 # Dependencias externas — CONSOLIDADAS por el agente de integración a partir de

@@ -30,13 +30,10 @@ def lookup_credentials(content: str, user: str) -> tuple[int, int] | None:
         if not line or line.startswith("#"):
             continue
         parts = line.split(":")
-        if len(parts) < 2:
+        if parts[0].strip() != user:
             continue
-        name, field = parts[0].strip(), parts[1].strip()
-        if name != user:
-            continue
-        if field == "" or field in ("x", "*") or field.startswith("!"):
-            return None
+        # The password field is not judged here: the SSH layer already decided
+        # authentication, and a key-only account (useradd writes "!") keeps its ids.
         if len(parts) < 4:
             return None
         try:
@@ -152,10 +149,12 @@ class LookupCredentialsTests(unittest.TestCase):
         passwd = "ana:hash:1001:1001:ana:/home/ana:/bin/sh\nana:hash:1002:1002:ana:/home/ana:/bin/sh\n"
         self.assertEqual(lookup_credentials(passwd, "ana"), (1001, 1001))
 
-    def test_locked_entries_are_not_accounts(self):
+    def test_key_only_entries_keep_their_ids(self):
+        # useradd writes "!" until passwd sets a password; such an account can still
+        # log in with a key and must get its own uid, never root's.
         for field in ("", "x", "*", "!locked", "!"):
             passwd = f"ana:{field}:1001:1001:ana:/home/ana:/bin/sh\n"
-            self.assertIsNone(lookup_credentials(passwd, "ana"), field)
+            self.assertEqual(lookup_credentials(passwd, "ana"), (1001, 1001), field)
 
     def test_malformed_ids_are_rejected(self):
         self.assertIsNone(lookup_credentials("ana:hash:nope:1001:a:/h:/bin/sh\n", "ana"))

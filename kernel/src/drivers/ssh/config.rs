@@ -25,7 +25,7 @@ fn valid_user_name(user: &str) -> bool {
 /// no tiene entrada o su home no es una ruta absoluta sin `..`.
 fn passwd_home(user: &str) -> Option<String> {
     let inode = crate::vfs::mount::resolve("/etc/passwd").ok()?;
-    let mut buf = alloc::vec![0u8; 2048];
+    let mut buf = alloc::vec![0u8; 4096];
     let n = inode.read_at(0, &mut buf).ok()?;
     let content = core::str::from_utf8(&buf[..n]).ok()?;
     for line in content.lines() {

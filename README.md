@@ -425,6 +425,7 @@ The following feature flags are available in `kernel/Cargo.toml`:
 | `pms` | *Disabled* | Enables hardware Peripheral & Memory Protection Unit (PMS) monitor and World-1 sandboxing. *Disabled by default* because baseline software memory protection (32 PSRAM-Exec execution slots and stack canary guards) is always active, while strict hardware World-1 traps would restrict unbuffered zero-copy DMA access used by peripheral drivers. |
 | `diag-ble-sync` | *Disabled* | Diagnostic feature for synchronous BLE execution. |
 | `diag-32k-stack` | *Disabled* | Increases default task stack size to 32 KB for diagnostic testing. |
+| `flash-8mb` | *Disabled* | Selects the 8 MB flash layout (`partitions-8mb.csv`) instead of the default 16 MB one; see [8 MB boards](#8-mb-boards-xiao-esp32-s3). |
 
 #### Compiling with Custom Profiles:
 
@@ -441,6 +442,27 @@ cargo run --release --features pms
 # Complete Subsystems Profile (Dual-core SMP + PMS Hardware Protection):
 cargo run --release --features "smp pms"
 ```
+
+#### 8 MB boards (XIAO ESP32-S3)
+
+The flash layout is chosen at build time; 16 MB (`partitions.csv`) stays the default. For boards with
+8 MB flash (for example Seeed XIAO ESP32-S3 / Sense, N8R8), build with the `flash-8mb` feature and flash with
+the 8 MB partition table:
+
+```bash
+cargo build --release --features flash-8mb
+espflash flash --port <PORT> --partition-table partitions-8mb.csv --flash-size 8mb \
+    target/xtensa-esp32s3-none-elf/release/kernel
+```
+
+On this board the console is UART0 on D6/D7 (GPIO43/44), not the USB port. At boot the kernel prints the
+detected flash size and warns if it is smaller than the selected layout (or notes that part of a larger flash is
+unused). `tools/tests/flash_layout_tests.py` checks `partitions.csv` / `partitions-8mb.csv` against the constants
+in `kernel/src/prelude.rs`.
+
+Hardware status: this layout was booted to the shell on a XIAO ESP32-S3 Sense. OTA, the LittleFS auxiliary
+area, EspFs persistence across reboots and coredump on the 8 MB layout have **not** been tested on hardware yet.
+Changing layout on a device that already holds a 16 MB install means reflashing; existing data is not migrated.
 
 ### 4.5 Expected serial output
 
@@ -763,9 +785,10 @@ EspressoOS/
 │   └── Cargo.toml
 ├── Cargo.lock               # Cargo workspace lockfile
 ├── Cargo.toml               # Main Cargo workspace manifest
-├── espflash.toml            # Flash size (16MB) and partition table configuration
+├── espflash.toml            # Flash size (16MB default) and partition table configuration
 ├── LICENSE                  # Project MIT License
-├── partitions.csv           # 16 MB flash partition layout table
+├── partitions.csv           # 16 MB flash partition layout table (default)
+├── partitions-8mb.csv       # 8 MB flash partition layout table (`--features flash-8mb`)
 └── rust-toolchain.toml      # Toolchain configuration (esp channel)
 ```
 
@@ -786,6 +809,19 @@ Flash layout defined in `kernel/src/prelude.rs` and `partitions.csv`:
 0x00420000 - 0x0081FFFF : OTA_0 Partition / Slot B (Secondary kernel, 4 MB)
 0x00820000 - 0x00FEFFFF : EspFs Filesystem (7.8 MB)
 0x00FF0000 - 0x00FFFFFF : CoreDump Partition (64 KB, ECDP + CRC32 userland fault records)
+```
+
+### 8 MB Flash Memory Layout
+Selected with `--features flash-8mb` (constants in `kernel/src/prelude.rs`, table in `partitions-8mb.csv`):
+
+```text
+0x00009000 - 0x0000EFFF : NVS Storage (24 KB)
+0x0000F000 - 0x00010FFF : OTA Control Data otadata (8 KB)
+0x00011000 - 0x0001FFFF : LittleFs Auxiliary NOR Storage /mnt/lfs (60 KB)
+0x00020000 - 0x0029FFFF : Factory Partition / Slot A (2.5 MB)
+0x002A0000 - 0x0051FFFF : OTA_0 Partition / Slot B (2.5 MB)
+0x00520000 - 0x007EFFFF : EspFs Filesystem (2.8 MB)
+0x007F0000 - 0x007FFFFF : CoreDump Partition (64 KB)
 ```
 
 ### SRAM and PSRAM Memory Layout

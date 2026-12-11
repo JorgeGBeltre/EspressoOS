@@ -126,12 +126,20 @@ fn main() -> ! {
     println!("[kernel] flash: {} MB usable", flash_cap / (1024 * 1024));
     if flash_cap < layout::FLASH_SIZE {
         println!(
-            "[kernel] warning: image header declares {} MB but layout needs {} MB; \
-             espfs (0x{:X}) and ota_0 (0x{:X}) are unreachable. Reflash with espflash.toml (size = \"16MB\").",
+            "[kernel] warning: image header declares {} MB but this build's layout needs {} MB; \
+             espfs (0x{:X}) and ota_0 (0x{:X}) are unreachable. Reflash with the matching \
+             partition table and --flash-size (see README, \"8 MB boards\").",
             flash_cap / (1024 * 1024),
             layout::FLASH_SIZE / (1024 * 1024),
             layout::FS_OFFSET,
             layout::OTA0_OFFSET
+        );
+    } else if flash_cap > layout::FLASH_SIZE {
+        println!(
+            "[kernel] note: flash is {} MB but this build's layout covers {} MB; \
+             the rest is unused (see README, \"8 MB boards\" for the layout selection).",
+            flash_cap / (1024 * 1024),
+            layout::FLASH_SIZE / (1024 * 1024)
         );
     }
 

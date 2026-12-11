@@ -43,6 +43,7 @@ struct ProgramHeader {
 // this loader needs.
 
 const PT_LOAD: u32 = 1;
+const PF_X: u32 = 1;
 const EM_XTENSA: u16 = 94;
 
 /// `<elf><fixups u32[]><count u32><magic u32>`, appended by kernel/build.rs. Found
@@ -95,12 +96,14 @@ fn load_inner(fd: vfs::Fd) -> KResult<LoadedElf> {
         return Err(KError::Corrupt);
     }
 
-    let phs = read_phdrs(fd, &eh)?;
+    let file_size = vfs::seek(fd, SeekFrom::End(0))?;
+    let phs = read_phdrs(fd, &eh, file_size)?;
     let (text, data) = measure(&phs)?;
 
     if text.size > SLOT_SIZE || data.size > SLOT_SIZE {
         return Err(KError::NoSpace);
     }
+    validate_segments(&eh, &phs, &text, &data, file_size)?;
 
     let fixups = read_fixups(fd)?;
 
@@ -120,12 +123,16 @@ struct Region {
     size: u32,
 }
 
-fn read_phdrs(fd: vfs::Fd, eh: &ElfHeader) -> KResult<Vec<ProgramHeader>> {
+fn read_phdrs(fd: vfs::Fd, eh: &ElfHeader, file_size: u64) -> KResult<Vec<ProgramHeader>> {
     let n = eh.e_phnum as usize;
     if n == 0 || eh.e_phentsize as usize != size_of::<ProgramHeader>() {
         return Err(KError::Corrupt);
     }
     let bytes = n * size_of::<ProgramHeader>();
+    // The table must lie inside the file before anything is read from it.
+    if (eh.e_phoff as u64) + (bytes as u64) > file_size {
+        return Err(KError::Corrupt);
+    }
     vfs::seek(fd, SeekFrom::Start(eh.e_phoff as u64))?;
     let mut raw = vec![0u8; bytes];
     if vfs::read(fd, &mut raw)? != bytes {
@@ -168,6 +175,53 @@ fn measure(phs: &[ProgramHeader]) -> KResult<(Region, Region)> {
         size: 0,
     });
     Ok((text, data))
+}
+
+/// Checks every PT_LOAD segment and the entry point against the file and the slot
+/// before `place` writes a single byte. The ELF arrives via the filesystem and is not
+/// authenticated: without this a crafted p_vaddr/p_memsz/p_filesz would make `place`
+/// write past the slot, into the next slot or kernel memory. All arithmetic is done in
+/// u64 or checked, so nothing wraps.
+fn validate_segments(
+    eh: &ElfHeader,
+    phs: &[ProgramHeader],
+    text: &Region,
+    data: &Region,
+    file_size: u64,
+) -> KResult<()> {
+    let mut entry_ok = false;
+    for ph in phs.iter().filter(|p| p.p_type == PT_LOAD && p.p_memsz > 0) {
+        if ph.p_filesz > ph.p_memsz {
+            return Err(KError::Corrupt);
+        }
+        // File range of the bytes to copy.
+        let file_end = (ph.p_offset as u64) + (ph.p_filesz as u64);
+        if file_end > file_size {
+            return Err(KError::Corrupt);
+        }
+        // Slot range, translated the way `place` does: offset from the region base.
+        let is_text = psram_exec::is_ibus_range(ph.p_vaddr);
+        let region = if is_text { text } else { data };
+        let off = ph
+            .p_vaddr
+            .checked_sub(region.base)
+            .ok_or(KError::Corrupt)?;
+        let end = off.checked_add(ph.p_memsz).ok_or(KError::Corrupt)?;
+        if end > SLOT_SIZE {
+            return Err(KError::Corrupt);
+        }
+        // The entry must be inside an executable segment on the instruction bus.
+        if is_text && ph.p_flags & PF_X != 0 {
+            let seg_end = ph.p_vaddr as u64 + ph.p_memsz as u64;
+            if eh.e_entry >= ph.p_vaddr && (eh.e_entry as u64) < seg_end {
+                entry_ok = true;
+            }
+        }
+    }
+    if !entry_ok {
+        return Err(KError::Corrupt);
+    }
+    Ok(())
 }
 
 fn read_fixups(fd: vfs::Fd) -> KResult<Vec<u32>> {

@@ -35,6 +35,13 @@ impl SessionShell {
     /// /dev/console. That function is gone and the race now yields BadFd, so the order
     /// is still required but no longer has a silently wrong answer.
     pub fn start(channel_id: u32, user: &str) -> KResult<SessionShell> {
+        // The shell runs with the credentials of the account that authenticated. The
+        // net task has no process to inherit them from and `register_process` no longer
+        // guesses, so a name with no `/etc/passwd` entry has no identity at all: refuse
+        // the session instead of handing it root.
+        let (uid, gid) = crate::drivers::passwd::lookup_credentials(user)
+            .ok_or(KError::PermissionDenied)?;
+
         let chan = session::create(
             ChannelKind::Ssh { channel_id },
             Some(String::from(user)),
@@ -55,8 +62,7 @@ impl SessionShell {
             }
         };
 
-        let pid =
-            scheduler::process::register_process("ssh-shell", tid, false, None);
+        let pid = scheduler::process::register_process("ssh-shell", tid, false, None, (uid, gid));
         scheduler::process::set_process_session(pid, chan.id);
 
         if let Err(e) = vfs::seed_fd_table(pid, SessionConsole::new(chan.clone())) {

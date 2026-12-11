@@ -290,7 +290,8 @@ fn main() -> ! {
         false,
     ) {
         Ok(tid) => {
-            let pid = scheduler::process::register_process("init-sup", tid, false, None);
+            // The local console is the trusted root session.
+            let pid = scheduler::process::register_process("init-sup", tid, false, None, (0, 0));
             scheduler::process::set_process_session(pid, uart_chan.id);
             if let Err(e) = vfs::seed_fd_table(pid, session::SessionConsole::new(uart_chan)) {
                 println!("[kernel] warning: could not seed supervisor fd table: {:?}", e);

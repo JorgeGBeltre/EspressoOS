@@ -177,6 +177,46 @@ fn update_passwd_content(existing: &str, user: &str, hashed_field: &str) -> KRes
     Ok(out)
 }
 
+/// Resolves a login name to `(uid, gid)` from `/etc/passwd`.
+///
+/// The SSH session starts its shell with whatever this returns, so the failure case is
+/// the security-relevant one: an account with no entry has no identity of its own, and
+/// `None` is what stops the pid-less net task from turning into an implicit uid 0.
+/// Entries that cannot log in anyway (empty, `x`, `*`, `!`) resolve to `None` too,
+/// matching `ssh::auth::verify_stored`.
+pub fn lookup_credentials(user: &str) -> Option<(u16, u16)> {
+    let inode = crate::vfs::mount::resolve("/etc/passwd").ok()?;
+    let mut buf = alloc::vec![0u8; 4096];
+    let n = inode.read_at(0, &mut buf).ok()?;
+    let content = core::str::from_utf8(&buf[..n]).ok()?;
+
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split(':');
+        let (name, field) = match (parts.next(), parts.next()) {
+            (Some(name), Some(field)) => (name.trim(), field.trim()),
+            _ => continue,
+        };
+        if name != user {
+            continue;
+        }
+        if field.is_empty() || field == "x" || field == "*" || field.starts_with('!') {
+            return None;
+        }
+        let uid: u32 = parts.next()?.trim().parse().ok()?;
+        let gid: u32 = parts.next()?.trim().parse().ok()?;
+        if uid > u16::MAX as u32 || gid > u16::MAX as u32 {
+            return None;
+        }
+        return Some((uid as u16, gid as u16));
+    }
+
+    None
+}
+
 struct PasswdDevice;
 
 impl crate::vfs::devfs::Device for PasswdDevice {

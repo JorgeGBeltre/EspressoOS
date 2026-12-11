@@ -76,7 +76,10 @@ pub type KResult<T> = Result<T, KError>;
 
 pub mod layout {
 
-    pub const FLASH_SIZE: u32 = 0x0100_0000;
+    // Flash geometry. The partition layout is selected at build time: 16 MB
+    // (default, `partitions.csv`) or 8 MB (`--features flash-8mb`,
+    // `partitions-8mb.csv`, e.g. XIAO ESP32-S3). `tools/tests/flash_layout_tests.py`
+    // checks both blocks below against the CSV files.
     pub const PART_TABLE_OFFSET: u32 = 0x0000_8000;
     pub const NVS_OFFSET: u32 = 0x0000_9000;
     pub const NVS_SIZE: u32 = 0x0000_6000;
@@ -85,13 +88,31 @@ pub mod layout {
     pub const AUX_LFS_OFFSET: u32 = 0x0001_1000;
     pub const AUX_LFS_SIZE: u32 = 0x0000_F000;
     pub const FACTORY_OFFSET: u32 = 0x0002_0000;
-    pub const FACTORY_SIZE: u32 = 0x0040_0000;
-    pub const OTA0_OFFSET: u32 = 0x0042_0000;
-    pub const OTA0_SIZE: u32 = 0x0040_0000;
-    pub const FS_OFFSET: u32 = 0x0082_0000;
-    pub const FS_SIZE: u32 = 0x007D_0000;
-    pub const COREDUMP_OFFSET: u32 = 0x00FF_0000;
     pub const COREDUMP_SIZE: u32 = 0x0001_0000;
+
+    #[cfg(not(feature = "flash-8mb"))]
+    mod sel {
+        pub const FLASH_SIZE: u32 = 0x0100_0000;
+        pub const FACTORY_SIZE: u32 = 0x0040_0000;
+        pub const OTA0_OFFSET: u32 = 0x0042_0000;
+        pub const OTA0_SIZE: u32 = 0x0040_0000;
+        pub const FS_OFFSET: u32 = 0x0082_0000;
+        pub const FS_SIZE: u32 = 0x007D_0000;
+        pub const COREDUMP_OFFSET: u32 = 0x00FF_0000;
+    }
+
+    #[cfg(feature = "flash-8mb")]
+    mod sel {
+        pub const FLASH_SIZE: u32 = 0x0080_0000;
+        pub const FACTORY_SIZE: u32 = 0x0028_0000;
+        pub const OTA0_OFFSET: u32 = 0x002A_0000;
+        pub const OTA0_SIZE: u32 = 0x0028_0000;
+        pub const FS_OFFSET: u32 = 0x0052_0000;
+        pub const FS_SIZE: u32 = 0x002D_0000;
+        pub const COREDUMP_OFFSET: u32 = 0x007F_0000;
+    }
+
+    pub use sel::*;
 
     pub const FLASH_SECTOR_SIZE: usize = 4096;
 

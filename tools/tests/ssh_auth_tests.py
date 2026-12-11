@@ -9,6 +9,7 @@ Espeja la lógica de:
 from __future__ import annotations
 
 import base64
+import os
 import struct
 import unittest
 
@@ -45,6 +46,45 @@ def parse_authorized_keys(content: str) -> list[bytes]:
         if len(blob) == 51 and blob[4:15] == b"ssh-ed25519":
             keys.append(blob)
     return keys
+
+
+def valid_user_name(user: str) -> bool:
+    return (
+        bool(user)
+        and user != "."
+        and not any(c in user for c in "/:\\\n\r\0")
+        and ".." not in user
+    )
+
+
+def passwd_home(passwd: str, user: str) -> str | None:
+    for line in passwd.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(":")
+        if parts[0].strip() != user:
+            continue
+        home = parts[5].strip() if len(parts) > 5 else ""
+        if not home:
+            home = "/root" if user == "root" else f"/home/{user}"
+        if not home.startswith("/") or ".." in home.split("/"):
+            return None
+        return home.rstrip("/")
+    return None
+
+
+def authorized_files_for(passwd: str, user: str) -> list[str]:
+    """Which authorized_keys files may authorize `user` (mirrors config.rs)."""
+    if not valid_user_name(user):
+        return []
+    home = passwd_home(passwd, user)
+    if home is None:
+        return []
+    files = [f"{home}/.ssh/authorized_keys"]
+    if user == "root":
+        files.append("/etc/authorized_keys")
+    return files
 
 
 class SshAuthTests(unittest.TestCase):
@@ -112,6 +152,41 @@ ssh-ed25519 {b64} admin@espressoos
         bad_line = f"ssh-ed25519 {b64} admin@espressoos"
         keys = parse_authorized_keys(bad_line)
         self.assertEqual(len(keys), 0)
+
+    PASSWD = "root:x:0:0:root:/root:/bin/sh\nalice:x:1001:1001:alice:/home/alice:/bin/sh\n"
+
+    def test_pubkey_files_are_per_user(self):
+        self.assertEqual(authorized_files_for(self.PASSWD, "alice"), ["/home/alice/.ssh/authorized_keys"])
+        self.assertEqual(
+            authorized_files_for(self.PASSWD, "root"),
+            ["/root/.ssh/authorized_keys", "/etc/authorized_keys"],
+        )
+
+    def test_global_authorized_keys_only_for_root(self):
+        self.assertNotIn("/etc/authorized_keys", authorized_files_for(self.PASSWD, "alice"))
+
+    def test_pubkey_unknown_user_rejected(self):
+        self.assertEqual(authorized_files_for(self.PASSWD, "mallory"), [])
+
+    def test_pubkey_user_path_traversal_rejected(self):
+        for bad in ["", ".", "..", "../root", "alice/../root", "a/b", "alice\n", "a:b"]:
+            self.assertEqual(authorized_files_for(self.PASSWD + "\n", bad), [], bad)
+
+    def test_pubkey_bad_home_rejected(self):
+        for home in ["relative/dir", "/home/../etc"]:
+            passwd = f"bob:x:1002:1002:bob:{home}:/bin/sh\n"
+            self.assertEqual(authorized_files_for(passwd, "bob"), [], home)
+
+    def test_rust_source_wires_user_into_pubkey_check(self):
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+        auth = open(os.path.join(root, "kernel/src/drivers/ssh/auth.rs")).read()
+        cfg = open(os.path.join(root, "kernel/src/drivers/ssh/config.rs")).read()
+        self.assertIn("is_authorized_key(user: &str", auth)
+        self.assertIn("authorized_key_blobs_for(user)", auth)
+        self.assertNotIn("authorized_key_blobs()", auth)
+        self.assertIn("fn valid_user_name", cfg)
+        self.assertIn('.ssh/authorized_keys', cfg)
+        self.assertIn('if user == "root"', cfg)
 
 
 if __name__ == "__main__":

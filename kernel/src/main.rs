@@ -873,7 +873,7 @@ fn init_etc_files() {
     }
     if vfs::mount::resolve("/etc/authorized_keys").is_ok() {
         println!(
-            "[kernel] NOTICE: /etc/authorized_keys exists and enables SSH public-key authentication"
+            "[kernel] NOTICE: /etc/authorized_keys exists and enables SSH public-key authentication for root"
         );
     }
 

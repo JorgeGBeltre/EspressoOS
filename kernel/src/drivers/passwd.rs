@@ -182,8 +182,9 @@ fn update_passwd_content(existing: &str, user: &str, hashed_field: &str) -> KRes
 /// The SSH session starts its shell with whatever this returns, so the failure case is
 /// the security-relevant one: an account with no entry has no identity of its own, and
 /// `None` is what stops the pid-less net task from turning into an implicit uid 0.
-/// Entries that cannot log in anyway (empty, `x`, `*`, `!`) resolve to `None` too,
-/// matching `ssh::auth::verify_stored`.
+/// The password field is not looked at: authentication has already been decided by
+/// the SSH layer, and a key-only account (`useradd` writes `!`) must still get its
+/// own identity.
 pub fn lookup_credentials(user: &str) -> Option<(u16, u16)> {
     let inode = crate::vfs::mount::resolve("/etc/passwd").ok()?;
     let mut buf = alloc::vec![0u8; 4096];
@@ -196,16 +197,10 @@ pub fn lookup_credentials(user: &str) -> Option<(u16, u16)> {
             continue;
         }
         let mut parts = line.split(':');
-        let (name, field) = match (parts.next(), parts.next()) {
-            (Some(name), Some(field)) => (name.trim(), field.trim()),
-            _ => continue,
-        };
-        if name != user {
+        if parts.next().map(str::trim) != Some(user) {
             continue;
         }
-        if field.is_empty() || field == "x" || field == "*" || field.starts_with('!') {
-            return None;
-        }
+        parts.next()?; // the password field: not ours to judge here
         let uid: u32 = parts.next()?.trim().parse().ok()?;
         let gid: u32 = parts.next()?.trim().parse().ok()?;
         if uid > u16::MAX as u32 || gid > u16::MAX as u32 {

@@ -226,7 +226,12 @@ fn spawn_child(
     // to arrange it. That inheritance is the whole point of giving the shell a pid.
     //
     // The slot rides on the process: reaping it is what returns the slot.
-    let pid = scheduler::process::register_process(name, tid, true, Some(loaded.slot));
+    //
+    // The credentials are the one thing not inherited behind our back: they are read
+    // from this shell and passed, so the child runs as the shell's user rather than as
+    // whatever register_process would otherwise fall back to.
+    let creds = scheduler::process::caller_creds();
+    let pid = scheduler::process::register_process(name, tid, true, Some(loaded.slot), creds);
 
     // Between register_process (which cloned the table) and unblock_task (after
     // which the child could run) is the only window where its table can be edited.

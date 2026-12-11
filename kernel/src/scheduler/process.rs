@@ -197,11 +197,20 @@ pub fn has_children(parent: Pid) -> bool {
         .unwrap_or(false)
 }
 
+/// Registers a process for `tid`, inheriting the fd table and cwd from the parent
+/// when there is one.
+///
+/// `creds` is explicit on purpose. The net task has no process entry, so there is no
+/// parent to inherit `(uid, gid)` from, and the old `unwrap_or(0)` silently made every
+/// such process root -- which is how every SSH session started as uid 0. A caller with
+/// no parent now states the identity it means: the console passes (0, 0), an SSH shell
+/// passes what `/etc/passwd` says its user is.
 pub fn register_process(
     name: &str,
     tid: Tid,
     is_user: bool,
     slot: Option<crate::mm::psram_exec::SlotIndex>,
+    creds: (u16, u16),
 ) -> Pid {
     // Outside the lock: scheduler::current() takes SCHED, and this used to call it
     // while holding PROCESS_TABLE -- nesting the two for no reason.
@@ -230,8 +239,9 @@ pub fn register_process(
     let root_dir = parent_ref
         .map(|p| p.root_dir.clone())
         .unwrap_or_else(|| String::from("/"));
-    let uid = parent_ref.map(|p| p.uid).unwrap_or(0);
-    let gid = parent_ref.map(|p| p.gid).unwrap_or(0);
+    // Not inherited from parent_ref: the caller states them, so an absent parent can
+    // no longer mean root.
+    let (uid, gid) = creds;
     let umask = parent_ref.map(|p| p.umask).unwrap_or(0o022);
     let nice = parent_ref.map(|p| p.nice).unwrap_or(0);
     let session_id = parent_ref.map(|p| p.session_id).unwrap_or(0);

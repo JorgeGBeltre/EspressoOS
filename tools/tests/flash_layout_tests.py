@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""flash_layout_tests.py -- the flash layouts in Rust and in the partition CSVs agree.
+
+`kernel/src/prelude.rs` (`layout` module: common constants plus one `mod sel`
+per cargo feature selection) is the source of truth for the kernel; the
+`partitions*.csv` files are what espflash writes to the device. This harness
+parses both and checks, for the 16 MB layout (default) and the 8 MB layout
+(`--features flash-8mb`):
+
+  - every Rust constant equals its CSV partition (offset / size),
+  - partitions are ordered, non-overlapping, 4 KB (data) / 64 KB (app) aligned,
+  - everything fits in the flash size of the layout,
+  - the auxiliary LittleFS area sits between otadata and factory.
+
+Optionally, `ESPRESSO_APP_BIN=<path to app image>` checks that the image fits
+the factory partition of both layouts.
+
+Run:  python tools/tests/flash_layout_tests.py   (or via run_all.py)
+"""
+
+import os
+import re
+import unittest
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+SECTOR = 0x1000
+APP_ALIGN = 0x10000
+
+
+def read(rel):
+    with open(os.path.join(ROOT, rel), encoding="utf-8") as fh:
+        return fh.read()
+
+
+def parse_consts(text):
+    return {m.group(1): int(m.group(2).replace("_", ""), 16)
+            for m in re.finditer(r"pub const (\w+): u32 = (0x[0-9A-Fa-f_]+);", text)}
+
+
+def rust_layouts():
+    """-> {'16mb': consts, '8mb': consts}; common consts merged into each."""
+    src = read("kernel/src/prelude.rs")
+    layout = src[src.index("pub mod layout"):]
+    blocks = {}
+    for m in re.finditer(r'#\[cfg\((not\()?feature = "flash-8mb"\)+\]\s*mod sel \{(.*?)\n    \}', layout, re.S):
+        blocks["16mb" if m.group(1) else "8mb"] = parse_consts(m.group(2))
+    assert set(blocks) == {"16mb", "8mb"}, "expected one sel block per layout"
+    first_sel = layout.index("#[cfg(not(feature")
+    common = parse_consts(layout[:first_sel])
+    return {k: {**common, **v} for k, v in blocks.items()}
+
+
+def parse_csv(rel):
+    parts = {}
+    for raw in read(rel).splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        f = [x.strip() for x in line.split(",")]
+        parts[f[0]] = (f[1], int(f[3], 0), int(f[4], 0))
+    return parts
+
+
+LAYOUTS = {"16mb": ("partitions.csv", 16), "8mb": ("partitions-8mb.csv", 8)}
+# Rust constant prefix -> CSV partition name
+MAP = {"NVS": "nvs", "OTADATA": "otadata", "FACTORY": "factory",
+       "OTA0": "ota_0", "FS": "fs", "COREDUMP": "coredump"}
+
+
+class FlashLayoutTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.rust = rust_layouts()
+
+    def each(self):
+        for key, (csv, mb) in LAYOUTS.items():
+            with self.subTest(layout=key):
+                yield key, parse_csv(csv), self.rust[key], mb * 1024 * 1024
+
+    def test_flash_size(self):
+        for key, _csv, rs, size in self.each():
+            self.assertEqual(rs["FLASH_SIZE"], size)
+
+    def test_rust_matches_csv(self):
+        for key, csv, rs, _ in self.each():
+            self.assertEqual(set(csv), set(MAP.values()))
+            for pfx, name in MAP.items():
+                _t, off, size = csv[name]
+                self.assertEqual(rs[pfx + "_OFFSET"], off, f"{key} {name} offset")
+                self.assertEqual(rs[pfx + "_SIZE"], size, f"{key} {name} size")
+
+    def test_ordered_non_overlapping_aligned_in_flash(self):
+        for key, csv, rs, size in self.each():
+            rows = list(csv.items())
+            self.assertEqual(rows, sorted(rows, key=lambda r: r[1][1]), "CSV in offset order")
+            end = 0x9000  # after bootloader + partition table
+            for name, (ptype, off, sz) in rows:
+                self.assertGreaterEqual(off, end, f"{key}: {name} overlaps previous")
+                self.assertEqual(off % SECTOR, 0, name)
+                self.assertEqual(sz % SECTOR, 0, name)
+                if ptype == "app":
+                    self.assertEqual(off % APP_ALIGN, 0, f"{name} must be 64 KB aligned")
+                end = off + sz
+            self.assertLessEqual(end, size, f"{key}: layout exceeds flash")
+
+    def test_coredump_is_last_64k(self):
+        for key, csv, rs, size in self.each():
+            self.assertEqual(rs["COREDUMP_OFFSET"] + rs["COREDUMP_SIZE"], size)
+
+    def test_fs_ends_at_coredump(self):
+        for key, csv, rs, size in self.each():
+            self.assertEqual(rs["FS_OFFSET"] + rs["FS_SIZE"], rs["COREDUMP_OFFSET"])
+
+    def test_slots_adjacent_and_equal(self):
+        for key, csv, rs, size in self.each():
+            self.assertEqual(rs["FACTORY_SIZE"], rs["OTA0_SIZE"])
+            self.assertEqual(rs["FACTORY_OFFSET"] + rs["FACTORY_SIZE"], rs["OTA0_OFFSET"])
+            self.assertEqual(rs["OTA0_OFFSET"] + rs["OTA0_SIZE"], rs["FS_OFFSET"])
+
+    def test_aux_lfs_between_otadata_and_factory(self):
+        for key, csv, rs, size in self.each():
+            self.assertEqual(rs["OTADATA_OFFSET"] + rs["OTADATA_SIZE"], rs["AUX_LFS_OFFSET"])
+            self.assertEqual(rs["AUX_LFS_OFFSET"] + rs["AUX_LFS_SIZE"], rs["FACTORY_OFFSET"])
+
+    def test_16mb_layout_unchanged(self):
+        # The default layout is an on-flash ABI (CONTRIBUTING.md section 11).
+        csv = parse_csv("partitions.csv")
+        self.assertEqual(csv["factory"], ("app", 0x20000, 0x400000))
+        self.assertEqual(csv["ota_0"], ("app", 0x420000, 0x400000))
+        self.assertEqual(csv["fs"], ("data", 0x820000, 0x7D0000))
+        self.assertEqual(csv["coredump"], ("data", 0xFF0000, 0x10000))
+
+    @unittest.skipUnless(os.environ.get("ESPRESSO_APP_BIN"), "ESPRESSO_APP_BIN not set")
+    def test_app_fits_factory(self):
+        n = os.path.getsize(os.environ["ESPRESSO_APP_BIN"])
+        for key, csv, rs, _ in self.each():
+            self.assertLessEqual(n, rs["FACTORY_SIZE"], f"app image ({n} B) too big for {key}")
+
+
+if __name__ == "__main__":
+    unittest.main()

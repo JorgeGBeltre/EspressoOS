@@ -45,10 +45,13 @@ jobs:
       - name: Ejecutar suite de pruebas lógicas
         run: python tools/tests/run_all.py
 
-      - name: Regenerar y validar tabla de particiones
-        run: python tools/partition-gen/partition_gen.py
+      - name: Regenerar y validar tablas de particiones (16 MB y 8 MB)
+        run: |
+          python tools/partition-gen/partition_gen.py
+          python tools/partition-gen/partition_gen.py partitions-8mb.csv /tmp/partitions-8mb.bin
+          rm -f /tmp/partitions-8mb.bin
 
-      - name: Instalar toolchain Rust Xtensa (esp32s3)
+      - name: Instalar toolchain Rust Xtensa (esp32s3) y espflash 3.3.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -59,7 +62,13 @@ jobs:
           chmod +x "$HOME/.cargo/bin/espup"
           "$HOME/.cargo/bin/espup" install --targets esp32s3 --log-level info --export-file "$HOME/export-esp.sh"
 
-      - name: Compilar Firmware Xtensa ESP32-S3 y verificar features SMP + PMS
+          curl -fsSL "https://github.com/esp-rs/espflash/releases/download/v3.3.0/espflash-x86_64-unknown-linux-gnu.zip" \
+            -o /tmp/espflash.zip
+          unzip -o /tmp/espflash.zip -d "$HOME/.cargo/bin"
+          chmod +x "$HOME/.cargo/bin/espflash"
+          rm -f /tmp/espflash.zip
+
+      - name: Compilar Firmware Xtensa ESP32-S3 y verificar features (SMP, PMS, flash-8mb)
         run: |
           set -euo pipefail
           export PATH="$HOME/.cargo/bin:$PATH"
@@ -69,11 +78,22 @@ jobs:
           cp kernel/src/wifi_credentials.rs.example kernel/src/wifi_credentials.rs
           cargo build --release
           cargo check --release --features "smp pms"
+          cargo check --release --features "flash-8mb"
 
           mkdir -p ci-artifacts
           cp target/xtensa-esp32s3-none-elf/release/kernel ci-artifacts/kernel.elf
           cp partitions.bin ci-artifacts/partitions.bin
           cp partitions.csv ci-artifacts/partitions.csv
+
+          espflash save-image \
+            --chip esp32s3 \
+            --flash-size 16mb \
+            --partition-table partitions.csv \
+            --skip-update-check \
+            ci-artifacts/kernel.elf \
+            /tmp/espressoos-factory-check.bin
+          ESPRESSO_APP_BIN=/tmp/espressoos-factory-check.bin python tools/tests/flash_layout_tests.py
+          rm -f /tmp/espressoos-factory-check.bin
 
       - name: Subir artefactos compilados para Release
         if: github.event_name != 'pull_request'

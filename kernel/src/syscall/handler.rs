@@ -416,8 +416,13 @@ fn sys_spawn(args: &[usize]) -> isize {
         Ok(tid) => {
             // The slot goes on the process: reaping it is what returns the slot to
             // the pool.
-            let pid =
-                crate::scheduler::process::register_process(path, tid, true, Some(loaded.slot));
+            let pid = crate::scheduler::process::register_process(
+                path,
+                tid,
+                true,
+                Some(loaded.slot),
+                crate::scheduler::process::caller_creds(),
+            );
             crate::scheduler::unblock_task(tid);
             pid as isize
         }

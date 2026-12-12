@@ -14,12 +14,16 @@ const MAX_LINE: usize = 256;
 
 pub(crate) const MAX_LINE_LEN: usize = MAX_LINE;
 
-/// Runs a userland program (e.g. "sh") with an optional user context (--user <username>).
-/// Returns the program exit code (negative on error).
+/// Runs a userland program (e.g. "sh") with an optional user context (--user <username>
+/// when launching the standard shell). Returns the program exit code (negative on error).
 pub fn run_userland(program: &str, user: Option<&str>) -> i32 {
+    let accepts_user_flag = program == "sh"
+        || program.ends_with("/sh")
+        || program == "bash"
+        || program.ends_with("/bash");
     match user {
-        Some(u) => commands::run_program(program, &["--user", u]),
-        None => commands::run_program(program, &[]),
+        Some(u) if accepts_user_flag => commands::run_program(program, &["--user", u]),
+        _ => commands::run_program(program, &[]),
     }
 }
 

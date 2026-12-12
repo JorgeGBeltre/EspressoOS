@@ -28,18 +28,11 @@ pub struct SessionShell {
 
 impl SessionShell {
     /// Wires up a session and lets it run.
-    ///
-    /// Blocked on purpose until seeded. This used to be the difference between an SSH
-    /// session and a hijacked serial port: an fd operation before `seed_fd_table` got
-    /// a table conjured by `or_insert_with(new_process_table)`, hardcoded to
-    /// /dev/console. That function is gone and the race now yields BadFd, so the order
-    /// is still required but no longer has a silently wrong answer.
     pub fn start(channel_id: u32, user: &str) -> KResult<SessionShell> {
-        // The shell runs with the credentials of the account that authenticated. The
-        // net task has no process to inherit them from and `register_process` no longer
-        // guesses, so a name with no `/etc/passwd` entry has no identity at all: refuse
-        // the session instead of handing it root.
-        let (uid, gid) = crate::drivers::passwd::lookup_credentials(user)
+        // Resolve full account identity (handling bootstrap mode when `/etc/passwd` does
+        // not exist yet, and rejecting unknown, locked `usermod -L`, or `nologin`/`false`
+        // accounts).
+        let account = crate::drivers::passwd::resolve_login_identity(user)
             .ok_or(KError::PermissionDenied)?;
 
         let chan = session::create(
@@ -62,13 +55,16 @@ impl SessionShell {
             }
         };
 
-        let pid = scheduler::process::register_process("ssh-shell", tid, false, None, (uid, gid));
+        let pid = scheduler::process::register_process(
+            "ssh-shell",
+            tid,
+            false,
+            None,
+            (account.uid, account.gid),
+        );
         scheduler::process::set_process_session(pid, chan.id);
 
         if let Err(e) = vfs::seed_fd_table(pid, SessionConsole::new(chan.clone())) {
-            // The task is still blocked and owns nothing, so undoing this is just
-            // dropping what we made. It never runs, so it never becomes a zombie
-            // for reap_orphans to find -- reap it here.
             scheduler::process::reap(pid);
             session::destroy(chan.id);
             return Err(e);
@@ -80,12 +76,6 @@ impl SessionShell {
 
     /// Ends the session. The shell's next read sees EOF, `run_session` returns,
     /// and task_trampoline exits the task for us.
-    ///
-    /// Deliberately does not reap: the task is almost certainly still running and
-    /// has not even noticed the EOF yet. Pulling its process entry now would make
-    /// get_current_pid() return None underneath it and drop its remaining writes
-    /// into pid 0's table. `process::reap_orphans` collects it once it is really
-    /// gone.
     pub fn close(&self) {
         session::destroy(self.chan.id);
     }
@@ -93,10 +83,6 @@ impl SessionShell {
 
 impl Drop for SessionShell {
     fn drop(&mut self) {
-        // Covers the paths that never reach an explicit close: a TCP reset that
-        // strands the Connection, or the Connection being replaced by the next
-        // client. Without this the task would sit forever on a channel nobody can
-        // reach.
         self.close();
     }
 }
@@ -173,14 +159,6 @@ impl Channel {
         }
     }
 
-    /// True once the shell has exited on its own -- the user typed `exit`, or it
-    /// died. Replaces the old "exit requested" flag: the session ends when the
-    /// shell actually ends, not when it announces it will.
-    ///
-    /// Must use `has_exited`, not a Zombie test: reap_orphans runs on this very
-    /// task and deletes the entry, so "not Zombie" and "not in the table" are both
-    /// "finished" here. Reading a missing pid as still-running would mean we never
-    /// send CHANNEL_CLOSE and the client hangs.
     pub fn shell_exited(&self) -> bool {
         match &self.shell {
             Some(s) => scheduler::process::has_exited(s.pid),
@@ -229,9 +207,38 @@ impl Channel {
 }
 
 fn ssh_shell_entry(arg: usize) {
-    let user = session::get(arg as u32).and_then(|c| c.user.clone());
-    let exit_code = crate::shell::run_userland("sh", user.as_deref());
+    let chan_id = arg as u32;
+    let user = session::get(chan_id).and_then(|c| c.user.clone());
+
+    // Start in the account's home directory (falling back to "/" if not yet created)
+    // and execute its configured login shell rather than unconditionally hardcoding "sh".
+    let shell_prog = match user.as_deref().and_then(crate::drivers::passwd::resolve_login_identity) {
+        Some(acc) => {
+            let _ = crate::shell::commands::cwd_set(&acc.home);
+            acc.shell
+        }
+        None => {
+            crate::shell::commands::write_all(
+                crate::shell::commands::STDOUT,
+                b"ssh: account unavailable\n",
+            );
+            session::destroy(chan_id);
+            return;
+        }
+    };
+
+    let exit_code = crate::shell::run_userland(&shell_prog, user.as_deref());
     if exit_code < 0 {
-        crate::shell::run_session(user.as_deref());
+        // Never drop an unprivileged remote SSH user into the in-kernel emergency shell,
+        // whose built-in commands call hardware/OTA/reset routines directly.
+        if scheduler::process::caller_creds().0 == 0 {
+            crate::shell::run_session(user.as_deref());
+        } else {
+            crate::shell::commands::write_all(
+                crate::shell::commands::STDOUT,
+                b"ssh: unable to spawn login shell (slots busy)\n",
+            );
+            session::destroy(chan_id);
+        }
     }
 }

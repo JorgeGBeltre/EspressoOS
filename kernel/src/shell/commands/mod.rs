@@ -478,6 +478,15 @@ pub fn dispatch(name: &str, args: &[&str]) -> i32 {
     }
 }
 
+fn require_root(cmd: &str) -> bool {
+    if scheduler::process::caller_creds().0 == 0 {
+        true
+    } else {
+        eprint_line(&format!("{}: permission denied", cmd));
+        false
+    }
+}
+
 fn cmd_echo(args: &[&str]) -> i32 {
     let mut newline = true;
     let mut start = 0usize;
@@ -562,32 +571,46 @@ fn cmd_wifi(args: &[&str]) -> i32 {
             0
         }
         ["connect", ssid] => {
+            if !require_root("wifi") {
+                return 1;
+            }
             emit_line(&format!("Connecting to '{}' (open network)...", ssid));
             wifi::request_connect(String::from(*ssid), String::new());
             emit_line("(use 'wifi status' to check the result)");
             0
         }
         ["connect", ssid, password] => {
+            if !require_root("wifi") {
+                return 1;
+            }
             emit_line(&format!("Connecting to '{}'...", ssid));
             wifi::request_connect(String::from(*ssid), String::from(*password));
             emit_line("(use 'wifi status' to check the result)");
             0
         }
         ["disconnect"] => {
+            if !require_root("wifi") {
+                return 1;
+            }
             wifi::request_disconnect();
             emit_line("Disconnecting...");
             0
         }
-        ["forget"] => match crate::drivers::wifi_store::clear() {
-            Ok(()) => {
-                emit_line("Saved Wi-Fi credentials cleared (reboot uses compiled defaults).");
-                0
+        ["forget"] => {
+            if !require_root("wifi") {
+                return 1;
             }
-            Err(e) => {
-                eprint_line(&format!("wifi: could not clear credentials: {:?}", e));
-                1
+            match crate::drivers::wifi_store::clear() {
+                Ok(()) => {
+                    emit_line("Saved Wi-Fi credentials cleared (reboot uses compiled defaults).");
+                    0
+                }
+                Err(e) => {
+                    eprint_line(&format!("wifi: could not clear credentials: {:?}", e));
+                    1
+                }
             }
-        },
+        }
         _ => {
             emit_line(
                 "usage: wifi status | scan | connect \"SSID\" [PASSWORD] | disconnect | forget",
@@ -746,6 +769,9 @@ fn cmd_ps() -> i32 {
 }
 
 fn cmd_reboot() -> i32 {
+    if !require_root("reboot") {
+        return 1;
+    }
     eprint_line("Rebooting the system...");
 
     esp_hal::reset::software_reset();
@@ -964,6 +990,9 @@ fn hex_bytes(data: &[u8]) -> String {
 }
 
 fn cmd_i2c(args: &[&str]) -> i32 {
+    if !require_root("i2c") {
+        return 1;
+    }
     use crate::drivers::i2c;
     match args.first().copied() {
         Some("scan") => {
@@ -1041,6 +1070,9 @@ fn cmd_i2c(args: &[&str]) -> i32 {
 }
 
 fn cmd_spi(args: &[&str]) -> i32 {
+    if !require_root("spi") {
+        return 1;
+    }
     use crate::drivers::spi;
     match args.first().copied() {
         Some("transfer") => {
@@ -1137,24 +1169,29 @@ fn cmd_ota(args: &[&str]) -> i32 {
                 }
             }
         }
-        Some("set") => match args.get(1).copied().and_then(parse_slot) {
-            Some(slot) => match ota::set_boot_slot(slot) {
-                Ok(()) => {
-                    emit_line(&format!("marked for boot: {}", slot_name(slot)));
-                    emit_line("note: the actual switch at boot requires a bootloader that");
-                    emit_line("honors otadata; see the OTA section of the README.");
-                    0
-                }
-                Err(e) => {
-                    eprint_line(&format!("ota set: {}", err_str(e)));
-                    1
-                }
-            },
-            None => {
-                eprint_line("usage: ota set factory|ota0");
-                2
+        Some("set") => {
+            if !require_root("ota") {
+                return 1;
             }
-        },
+            match args.get(1).copied().and_then(parse_slot) {
+                Some(slot) => match ota::set_boot_slot(slot) {
+                    Ok(()) => {
+                        emit_line(&format!("marked for boot: {}", slot_name(slot)));
+                        emit_line("note: the actual switch at boot requires a bootloader that");
+                        emit_line("honors otadata; see the OTA section of the README.");
+                        0
+                    }
+                    Err(e) => {
+                        eprint_line(&format!("ota set: {}", err_str(e)));
+                        1
+                    }
+                },
+                None => {
+                    eprint_line("usage: ota set factory|ota0");
+                    2
+                }
+            }
+        }
         Some("rx") => {
             let n = ota::rx_len();
             if n == 0 {
@@ -1258,6 +1295,9 @@ fn cmd_pms(args: &[&str]) -> i32 {
     }
     match args.first().copied() {
         Some("world1") => {
+            if !require_root("pms") {
+                return 1;
+            }
             emit_line("PMS: applying World-1 restriction (experimental)...");
             match crate::mm::mpu::protect_world1_wx() {
                 Some(s) => {
@@ -1295,6 +1335,9 @@ fn cmd_power(args: &[&str]) -> i32 {
             1
         }
         Some("deep-sleep") => {
+            if !require_root("power") {
+                return 1;
+            }
             crate::drivers::power::enter_deep_sleep(secs);
         }
         _ => {
@@ -1327,6 +1370,9 @@ fn cmd_ble(args: &[&str]) -> i32 {
             0
         }
         Some("advertise") => {
+            if !require_root("ble") {
+                return 1;
+            }
             crate::drivers::ble::start_advertising();
             0
         }

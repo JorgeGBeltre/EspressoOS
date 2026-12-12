@@ -460,8 +460,10 @@ detected flash size and warns if it is smaller than the selected layout (or note
 unused). `tools/tests/flash_layout_tests.py` checks `partitions.csv` / `partitions-8mb.csv` against the constants
 in `kernel/src/prelude.rs`.
 
-Hardware status: this layout was booted to the shell on a XIAO ESP32-S3 Sense. OTA, the LittleFS auxiliary
-area, EspFs persistence across reboots and coredump on the 8 MB layout have **not** been tested on hardware yet.
+Hardware status: this layout was booted to the shell on a XIAO ESP32-S3 Sense. Because `EspFs` uses two-half
+ping-pong compaction, the 2.8 MB `fs` partition provides ~1.40 MB of active filesystem capacity (of which the
+210 compacted `/bin/*` binaries occupy ~1.12 MB). OTA, the LittleFS auxiliary area, EspFs persistence across
+reboots and coredump on the 8 MB layout have **not** been tested on hardware yet.
 Changing layout on a device that already holds a 16 MB install means reflashing; existing data is not migrated.
 
 ### 4.5 Expected serial output

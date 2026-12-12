@@ -2,6 +2,7 @@
 
 use super::config;
 use super::proto::{Reader, Writer, SSH_MSG_USERAUTH_REQUEST};
+use crate::drivers::passwd::{self, PasswdState};
 use crate::prelude::*;
 
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -84,7 +85,7 @@ fn verify_stored(field: &str, password: &[u8]) -> bool {
             _ => return false,
         };
 
-        let got = crate::drivers::passwd::pbkdf2_hmac_sha256(password, &salt, iterations);
+        let got = passwd::pbkdf2_hmac_sha256(password, &salt, iterations);
         return ct_eq(&got, &expected);
     }
 
@@ -110,45 +111,36 @@ fn verify_stored(field: &str, password: &[u8]) -> bool {
 }
 
 pub fn check_password(user: &str, password: &[u8]) -> AuthResult {
-    let mut passwd_has_entries = false;
-    if let Ok(inode) = crate::vfs::mount::resolve("/etc/passwd") {
-        let mut buf = [0u8; 512];
-        if let Ok(n) = inode.read_at(0, &mut buf) {
-            if let Ok(content) = core::str::from_utf8(&buf[..n]) {
-                for line in content.lines() {
-                    let line = line.trim();
-                    if line.is_empty() || line.starts_with('#') {
-                        continue;
-                    }
-                    let mut parts = line.split(':');
-                    if let (Some(u), Some(field)) = (parts.next(), parts.next()) {
-                        passwd_has_entries = true;
-                        let u_trimmed = u.trim();
-                        let f_trimmed = field.trim();
-                        if ct_eq(user.as_bytes(), u_trimmed.as_bytes()) {
-                            return if verify_stored(f_trimmed, password) {
-                                AuthResult::Success
-                            } else {
-                                AuthResult::Failure
-                            };
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if passwd_has_entries {
+    if !passwd::valid_user_name(user) {
         return AuthResult::Failure;
     }
 
-    let user_ok = ct_eq(user.as_bytes(), config::DEV_USER.as_bytes());
-    let pass_ok = ct_eq(password, config::DEV_PASSWORD);
-
-    if user_ok && pass_ok {
-        AuthResult::Success
-    } else {
-        AuthResult::Failure
+    match passwd::read_passwd_state() {
+        PasswdState::Corrupt => AuthResult::Failure,
+        PasswdState::Configured(records) => {
+            for rec in records {
+                if ct_eq(user.as_bytes(), rec.user.as_bytes()) {
+                    if !rec.allows_shell_login() {
+                        return AuthResult::Failure;
+                    }
+                    return if verify_stored(&rec.password_field, password) {
+                        AuthResult::Success
+                    } else {
+                        AuthResult::Failure
+                    };
+                }
+            }
+            AuthResult::Failure
+        }
+        PasswdState::MissingOrEmpty => {
+            let user_ok = ct_eq(user.as_bytes(), config::DEV_USER.as_bytes());
+            let pass_ok = ct_eq(password, config::DEV_PASSWORD);
+            if user_ok && pass_ok {
+                AuthResult::Success
+            } else {
+                AuthResult::Failure
+            }
+        }
     }
 }
 
@@ -165,9 +157,9 @@ pub fn signed_blob(session_id: &[u8], user: &str, algo: &[u8], key_blob: &[u8]) 
     w.into_bytes()
 }
 
-pub fn is_authorized_key(_user: &str, key_blob: &[u8]) -> bool {
+pub fn is_authorized_key(user: &str, key_blob: &[u8]) -> bool {
     let mut authorized = false;
-    for k in config::authorized_key_blobs() {
+    for k in config::authorized_key_blobs_for(user) {
         authorized |= ct_eq(&k, key_blob);
     }
     authorized

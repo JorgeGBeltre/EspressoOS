@@ -37,11 +37,6 @@ struct ProgramHeader {
     p_align: u32,
 }
 
-// DynEntry / RelEntry / RelaEntry lived here to walk PT_DYNAMIC. They went with the
-// ET_DYN branch: the kernel does not parse ELF relocations at all any more. The host
-// digests them at build time into a flat fixup table, which is the only ELF knowledge
-// this loader needs.
-
 const PT_LOAD: u32 = 1;
 const PF_X: u32 = 1;
 const EM_XTENSA: u16 = 94;
@@ -50,6 +45,14 @@ const EM_XTENSA: u16 = 94;
 /// by seeking from the end, so no section header is ever parsed.
 const FIXUP_MAGIC: u32 = 0x4553_5046; // "ESPF"
 const TRAILER_LEN: u64 = 8;
+
+/// Upper bound on relocation entries for one binary: two `SLOT_SIZE` regions (`ITEXT` +
+/// `UDATA`) hold at most `(2 * SLOT_SIZE) / 4` 32-bit words (`8192`). Rejecting larger
+/// counts before allocating prevents kernel heap exhaustion on crafted files.
+pub const MAX_FIXUPS: u64 = ((2 * SLOT_SIZE) / 4) as u64;
+
+/// Upper bound on ELF program headers to prevent excessive heap allocation.
+const MAX_PHDRS: usize = 16;
 
 /// A program resident in a slot. `slot` travels with it because whoever reaps the
 /// process has to hand the slot back -- nothing else knows which one it took.
@@ -70,13 +73,6 @@ fn rd32(b: &[u8], o: usize) -> u32 {
 }
 
 /// Loads a program into a free slot and relocates it there.
-///
-/// There is no PIE on this target -- the LLVM Xtensa backend refuses to emit it --
-/// so the binary is an ordinary ET_EXEC linked at slot 0's addresses, and moving it
-/// elsewhere means patching the words listed in its fixup trailer. Xtensa makes
-/// that cheap: no instruction can hold a 32-bit absolute, so every far reference
-/// goes through the literal pool, and literals are data. Tens of words per binary,
-/// no instruction decoding. See kernel/build.rs for how the table is made.
 pub fn load_elf(path: &str) -> KResult<LoadedElf> {
     let fd = vfs::open(path, OpenFlags::RDONLY)?;
     let r = load_inner(fd);
@@ -97,15 +93,14 @@ fn load_inner(fd: vfs::Fd) -> KResult<LoadedElf> {
     }
 
     let file_size = vfs::seek(fd, SeekFrom::End(0))?;
-    let phs = read_phdrs(fd, &eh, file_size)?;
+    let (fixups, elf_end) = read_fixups(fd, file_size)?;
+    let phs = read_phdrs(fd, &eh, elf_end)?;
     let (text, data) = measure(&phs)?;
 
     if text.size > SLOT_SIZE || data.size > SLOT_SIZE {
         return Err(KError::NoSpace);
     }
-    validate_segments(&eh, &phs, &text, &data, file_size)?;
-
-    let fixups = read_fixups(fd)?;
+    validate_segments(&eh, &phs, &text, &data, elf_end)?;
 
     let slot = psram_exec::slot_alloc().ok_or(KError::Busy)?;
     match place(fd, &eh, &phs, &text, &data, slot, &fixups) {
@@ -123,14 +118,13 @@ struct Region {
     size: u32,
 }
 
-fn read_phdrs(fd: vfs::Fd, eh: &ElfHeader, file_size: u64) -> KResult<Vec<ProgramHeader>> {
+fn read_phdrs(fd: vfs::Fd, eh: &ElfHeader, elf_end: u64) -> KResult<Vec<ProgramHeader>> {
     let n = eh.e_phnum as usize;
-    if n == 0 || eh.e_phentsize as usize != size_of::<ProgramHeader>() {
+    if n == 0 || n > MAX_PHDRS || eh.e_phentsize as usize != size_of::<ProgramHeader>() {
         return Err(KError::Corrupt);
     }
     let bytes = n * size_of::<ProgramHeader>();
-    // The table must lie inside the file before anything is read from it.
-    if (eh.e_phoff as u64) + (bytes as u64) > file_size {
+    if (eh.e_phoff as u64).saturating_add(bytes as u64) > elf_end {
         return Err(KError::Corrupt);
     }
     vfs::seek(fd, SeekFrom::Start(eh.e_phoff as u64))?;
@@ -141,9 +135,7 @@ fn read_phdrs(fd: vfs::Fd, eh: &ElfHeader, file_size: u64) -> KResult<Vec<Progra
     Ok(unsafe { core::slice::from_raw_parts(raw.as_ptr() as *const ProgramHeader, n) }.to_vec())
 }
 
-/// Where the binary was linked, split by bus. The loader derives this rather than
-/// trusting a constant, so it stays correct if build.rs ever moves the canonical
-/// address.
+/// Where the binary was linked, split by bus.
 fn measure(phs: &[ProgramHeader]) -> KResult<(Region, Region)> {
     let (mut t, mut d) = (None::<Region>, None::<Region>);
     for ph in phs.iter().filter(|p| p.p_type == PT_LOAD && p.p_memsz > 0) {
@@ -160,16 +152,15 @@ fn measure(phs: &[ProgramHeader]) -> KResult<(Region, Region)> {
             },
             Some(r) => {
                 let base = r.base.min(ph.p_vaddr);
+                let prev_end = r.base.checked_add(r.size).ok_or(KError::Corrupt)?;
                 Region {
                     base,
-                    size: (r.base + r.size).max(end) - base,
+                    size: prev_end.max(end) - base,
                 }
             }
         });
     }
     let text = t.ok_or(KError::Corrupt)?;
-    // A program with no data at all is legal; give it an empty region anchored
-    // wherever build.rs put UDATA so the bias math stays uniform.
     let data = d.unwrap_or(Region {
         base: crate::userland_bin::USERLAND_LINK_DATA,
         size: 0,
@@ -177,29 +168,30 @@ fn measure(phs: &[ProgramHeader]) -> KResult<(Region, Region)> {
     Ok((text, data))
 }
 
-/// Checks every PT_LOAD segment and the entry point against the file and the slot
-/// before `place` writes a single byte. The ELF arrives via the filesystem and is not
-/// authenticated: without this a crafted p_vaddr/p_memsz/p_filesz would make `place`
-/// write past the slot, into the next slot or kernel memory. All arithmetic is done in
-/// u64 or checked, so nothing wraps.
+/// Checks every PT_LOAD segment and the entry point against the ELF payload boundary
+/// (`elf_end`, excluding the `ESPF` trailer) and the slot geometry before `place` writes
+/// a single byte. Rejects `p_filesz > p_memsz`, out-of-range offsets, overlapping
+/// segments in the same bus, and entry points outside file-backed executable `.text`.
 fn validate_segments(
     eh: &ElfHeader,
     phs: &[ProgramHeader],
     text: &Region,
     data: &Region,
-    file_size: u64,
+    elf_end: u64,
 ) -> KResult<()> {
     let mut entry_ok = false;
+    let mut text_spans: Vec<(u32, u32)> = Vec::new();
+    let mut data_spans: Vec<(u32, u32)> = Vec::new();
+
     for ph in phs.iter().filter(|p| p.p_type == PT_LOAD && p.p_memsz > 0) {
         if ph.p_filesz > ph.p_memsz {
             return Err(KError::Corrupt);
         }
-        // File range of the bytes to copy.
         let file_end = (ph.p_offset as u64) + (ph.p_filesz as u64);
-        if file_end > file_size {
+        if file_end > elf_end {
             return Err(KError::Corrupt);
         }
-        // Slot range, translated the way `place` does: offset from the region base.
+
         let is_text = psram_exec::is_ibus_range(ph.p_vaddr);
         let region = if is_text { text } else { data };
         let off = ph
@@ -210,10 +202,17 @@ fn validate_segments(
         if end > SLOT_SIZE {
             return Err(KError::Corrupt);
         }
-        // The entry must be inside an executable segment on the instruction bus.
-        if is_text && ph.p_flags & PF_X != 0 {
-            let seg_end = ph.p_vaddr as u64 + ph.p_memsz as u64;
-            if eh.e_entry >= ph.p_vaddr && (eh.e_entry as u64) < seg_end {
+
+        let spans = if is_text { &mut text_spans } else { &mut data_spans };
+        if spans.iter().any(|&(lo, hi)| off < hi && lo < end) {
+            return Err(KError::Corrupt);
+        }
+        spans.push((off, end));
+
+        // `e_entry` must lie inside initialized file bytes (`p_filesz`), never zeroed `.bss`.
+        if is_text && (ph.p_flags & PF_X != 0) && ph.p_filesz > 0 {
+            let exec_file_end = (ph.p_vaddr as u64) + (ph.p_filesz as u64);
+            if eh.e_entry >= ph.p_vaddr && (eh.e_entry as u64) < exec_file_end {
                 entry_ok = true;
             }
         }
@@ -224,9 +223,10 @@ fn validate_segments(
     Ok(())
 }
 
-fn read_fixups(fd: vfs::Fd) -> KResult<Vec<u32>> {
-    let size = vfs::seek(fd, SeekFrom::End(0))?;
-    if size < TRAILER_LEN {
+/// Reads the trailing `ESPF` relocation table and returns `(fixups, elf_end)` where
+/// `elf_end` is the byte offset at which the relocation trailer starts.
+fn read_fixups(fd: vfs::Fd, size: u64) -> KResult<(Vec<u32>, u64)> {
+    if size < (size_of::<ElfHeader>() as u64) + TRAILER_LEN {
         return Err(KError::Corrupt);
     }
     vfs::seek(fd, SeekFrom::Start(size - TRAILER_LEN))?;
@@ -238,20 +238,25 @@ fn read_fixups(fd: vfs::Fd) -> KResult<Vec<u32>> {
         return Err(KError::Corrupt);
     }
     let count = rd32(&t, 0) as u64;
+    if count > MAX_FIXUPS {
+        return Err(KError::Corrupt);
+    }
     let bytes = count
         .checked_mul(4)
         .and_then(|b| b.checked_add(TRAILER_LEN))
         .ok_or(KError::Corrupt)?;
-    if bytes > size {
+    if bytes > size || size - bytes < size_of::<ElfHeader>() as u64 {
         return Err(KError::Corrupt);
     }
 
-    vfs::seek(fd, SeekFrom::Start(size - bytes))?;
+    let elf_end = size - bytes;
+    vfs::seek(fd, SeekFrom::Start(elf_end))?;
     let mut raw = vec![0u8; (count * 4) as usize];
     if vfs::read(fd, &mut raw)? != raw.len() {
         return Err(KError::Corrupt);
     }
-    Ok((0..count as usize).map(|i| rd32(&raw, i * 4)).collect())
+    let fixups = (0..count as usize).map(|i| rd32(&raw, i * 4)).collect();
+    Ok((fixups, elf_end))
 }
 
 fn place(
@@ -264,9 +269,6 @@ fn place(
     fixups: &[u32],
 ) -> KResult<LoadedElf> {
     let text_exec = psram_exec::slot_text_exec(slot);
-    // Every store below goes through the data alias. Writing to text_exec would not
-    // fault -- the store would land somewhere and the CPU would keep fetching the
-    // old bytes.
     let text_write = psram_exec::slot_text_write(slot) as u32;
     let data_write = psram_exec::slot_data(slot) as u32;
 
@@ -294,17 +296,6 @@ fn place(
 
     apply_fixups(fixups, text, data, text_write, data_write, text_bias, data_bias)?;
 
-    // Everything above wrote code through the DATA alias, so those bytes sit in the
-    // data cache while the instruction cache still holds whatever this slot used to
-    // contain. Write back first, then invalidate: the reverse order would drop the
-    // stale lines and immediately refetch them from PSRAM before the new bytes had
-    // landed there.
-    //
-    // Cache_WriteBack_All / Cache_Invalidate_ICache_All take no address, which is
-    // the whole reason there is nothing to get wrong here -- no range and no alias
-    // to pass, and therefore no way to pass the wrong one. It costs a full icache
-    // invalidate per exec, which is the right trade for a path that runs once per
-    // program launch.
     psram_exec::sync_caches();
 
     Ok(LoadedElf {
@@ -316,13 +307,6 @@ fn place(
     })
 }
 
-/// Adds the slot's bias to every word the host said holds an address.
-///
-/// Read-modify-write, never `S + A`: `ld --emit-relocs` leaves the addend at 0 for
-/// section symbols and keeps the resolved value in the word (240 of the 273
-/// relocations across the ten binaries have `S + A != word`). The word is right by
-/// construction -- it is what runs today at the link address -- so all it needs is
-/// the bias.
 fn apply_fixups(
     fixups: &[u32],
     text: &Region,
@@ -343,9 +327,6 @@ fn apply_fixups(
             (text, text_write)
         };
 
-        // The trailer comes from our own build, but it arrives via the filesystem
-        // and nothing has authenticated it. A corrupt offset would otherwise patch
-        // whatever sits past the slot -- the next slot's code, or the heap.
         if off.checked_add(4).ok_or(KError::Fault)? > region.size.min(SLOT_SIZE) {
             return Err(KError::Fault);
         }
@@ -356,29 +337,6 @@ fn apply_fixups(
     Ok(())
 }
 
-/// Writes the argv blob into the top of a freshly loaded program's data slot and
-/// returns a pointer to it, which is what the child's task entry receives.
-///
-/// `argv[0]` is the program name, as in C. Layout, in the child's own addresses:
-///
-///     [argc: u32][argv[0]]..[argv[argc-1]][NULL][argv[0]\0][argv[1]\0]..
-///
-/// argc leads so `_start` can unpack both of main's parameters from the single
-/// usize the kernel passes: argc is `*blob` and argv is `blob + 4`.
-///
-/// It goes at the TOP of the slot growing down, not after .bss, so that its address
-/// does not move when the program's data does. The pointers inside are the child's
-/// final addresses -- the blob is built after the image is placed, so nothing about
-/// it needs relocating.
-///
-/// It lives and dies with the slot: no allocation, and slot_free takes it with the
-/// image.
-///
-/// Lives here rather than in the shell because both ways to start a program need it,
-/// and they are in different crates' worth of the tree: the kernel shell's
-/// `spawn_child`, and `sys_spawn` for a userland parent like /bin/sh. When only the
-/// shell had it, sys_spawn passed 0 as the task argument and every program it started
-/// took a LoadProhibited on `_start`'s first instruction.
 pub fn write_argv(loaded: &LoadedElf, argv: &[&str]) -> KResult<usize> {
     let argc = argv.len();
     let ptrs_len = 4 + (argc + 1) * 4;
@@ -390,7 +348,6 @@ pub fn write_argv(loaded: &LoadedElf, argv: &[&str]) -> KResult<usize> {
         return Err(KError::NoSpace);
     }
     let off = slot - blob_len;
-    // The image's .bss ends at data_size; below that is the program's own memory.
     if off < loaded.data_size as usize {
         return Err(KError::NoSpace);
     }
@@ -408,13 +365,8 @@ pub fn write_argv(loaded: &LoadedElf, argv: &[&str]) -> KResult<usize> {
             ptr_at += 4;
             str_at += s.len() + 1;
         }
-        // argv is NULL-terminated as well as counted, so a program can walk it
-        // either way.
         *(ptr_at as *mut u32) = 0;
     }
 
-    // No sync_caches: this is the data bus on both sides. The image needed it
-    // because its code was written through the data alias and fetched through the
-    // instruction bus; argv is written and read through the same cache.
     Ok(base)
 }

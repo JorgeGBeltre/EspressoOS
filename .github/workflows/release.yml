@@ -106,6 +106,7 @@ jobs:
           cp kernel/src/wifi_credentials.rs.example kernel/src/wifi_credentials.rs
           cargo build --release
           cargo check --release --features "smp pms"
+          cargo check --release --features "flash-8mb"
 
           mkdir -p ci-artifacts
           cp target/xtensa-esp32s3-none-elf/release/kernel ci-artifacts/kernel.elf
@@ -139,6 +140,9 @@ jobs:
             --skip-update-check \
             "${ELF_PATH}" \
             "release-dist/EspressoOS-v${VER}-esp32s3-factory.bin"
+
+          ESPRESSO_APP_BIN="release-dist/EspressoOS-v${VER}-esp32s3-factory.bin" \
+            python tools/tests/flash_layout_tests.py
 
           cp "${ELF_PATH}" "release-dist/EspressoOS-v${VER}-esp32s3.elf"
           cp "${PART_CSV}" "release-dist/partitions.csv"

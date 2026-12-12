@@ -130,6 +130,18 @@ class FlashLayoutTests(unittest.TestCase):
         self.assertEqual(csv["fs"], ("data", 0x820000, 0x7D0000))
         self.assertEqual(csv["coredump"], ("data", 0xFF0000, 0x10000))
 
+    def test_espfs_ping_pong_active_half_capacity(self):
+        # EspFs uses 2 superblock sectors + two equal ping-pong compaction halves.
+        min_active_half = {"16mb": 3_900_000, "8mb": 1_350_000}
+        for key, _csv, rs, _ in self.each():
+            total_sectors = rs["FS_SIZE"] // SECTOR
+            half_size = ((total_sectors - 2) // 2) * SECTOR
+            self.assertGreaterEqual(
+                half_size,
+                min_active_half[key],
+                f"{key}: EspFs active half ({half_size} B) below safe userland budget",
+            )
+
     @unittest.skipUnless(os.environ.get("ESPRESSO_APP_BIN"), "ESPRESSO_APP_BIN not set")
     def test_app_fits_factory(self):
         n = os.path.getsize(os.environ["ESPRESSO_APP_BIN"])

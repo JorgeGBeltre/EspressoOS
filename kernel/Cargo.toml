@@ -33,6 +33,9 @@ diag-ble-sync = []
 diag-32k-stack = []
 # 8 MB flash layout (partitions-8mb.csv), e.g. XIAO ESP32-S3. Default = 16 MB.
 flash-8mb = []
+# 4 MB userland execution pool (32 slots of 64 KB per half, 4 MB PSRAM heap).
+# Default is the 2 MB standard profile (32 slots of 32 KB per half, 6 MB heap).
+exec-pool-4mb = []
 
 # ============================================================================
 # Dependencias externas — CONSOLIDADAS por el agente de integración a partir de

@@ -5,6 +5,13 @@ use std::io::Write as IoWrite;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "src/mm/exec_pool_profile.rs"]
+mod exec_pool_profile;
+
+use exec_pool_profile::{
+    ExecPoolProfile, EXEC_POOL_2MB, EXEC_POOL_4MB, LINK_DATA_ORIGIN,
+};
+
 const APPS: &[&str] = &[
     "init", "sh", "cat", "echo", "ls", "ota", "ping", "sntp", "netstat", "httpd", "sleep", "badptr",
     "cwdtest", "mkdir", "touch", "rm", "write", "wifi", "ip", "nmcli", "ioctltest",
@@ -50,12 +57,17 @@ const APPS: &[&str] = &[
 // in eight slots, eight of them shared slot 2, so `ls` and `cat` could not run at
 // the same time either. That is what blocked pipelines.
 //
-// These three must agree with mm::psram_exec; they are emitted into userland_bin.rs
-// and asserted there, because a linker script that disagrees with the pool would
-// overflow into the neighbouring slot at run time and not at build time.
-const LINK_TEXT: u32 = 0x4280_0000; // == psram_exec::slot_text_exec(0)
-const LINK_DATA: u32 = 0x3c17_0000; // == psram_exec::slot_data(0)
-const SLOT_SIZE: u32 = 16 * 1024; // == psram_exec::SLOT_SIZE
+// The pool geometry and link-time text base come from the shared profile file.
+// They are emitted into userland_bin.rs and asserted against mm::psram_exec, so
+// a linker script that disagrees with the pool fails at compile time instead of
+// overflowing into a neighbouring slot on the board.
+fn active_exec_pool_profile() -> ExecPoolProfile {
+    if env::var_os("CARGO_FEATURE_EXEC_POOL_4MB").is_some() {
+        EXEC_POOL_4MB
+    } else {
+        EXEC_POOL_2MB
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Fixup extraction
@@ -440,6 +452,13 @@ fn main() {
     println!("cargo:rerun-if-changed=../userland/apps/src");
     println!("cargo:rerun-if-changed=../userland/libc/src");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/mm/exec_pool_profile.rs");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_EXEC_POOL_4MB");
+
+    let profile = active_exec_pool_profile();
+    let link_text = profile.ibus_base;
+    let link_data = LINK_DATA_ORIGIN;
+    let slot_size = profile.slot_size;
 
     let manifest = env::var("CARGO_MANIFEST_DIR").unwrap();
     let uland = PathBuf::from(&manifest).parent().unwrap().join("userland");
@@ -452,8 +471,8 @@ fn main() {
     let script = format!(
         "ENTRY(_start)\n\
 MEMORY {{\n\
-\x20 ITEXT (rx) : ORIGIN = 0x{LINK_TEXT:08x}, LENGTH = {slot_k}K\n\
-\x20 UDATA (rw) : ORIGIN = 0x{LINK_DATA:08x}, LENGTH = {slot_k}K\n\
+\x20 ITEXT (rx) : ORIGIN = 0x{link_text:08x}, LENGTH = {slot_k}K\n\
+\x20 UDATA (rw) : ORIGIN = 0x{link_data:08x}, LENGTH = {slot_k}K\n\
 }}\n\
 SECTIONS {{\n\
 \x20 .text : {{ *(.literal._start) *(.text._start) *(.literal .literal.*) *(.text .text.*) }} > ITEXT\n\
@@ -461,7 +480,7 @@ SECTIONS {{\n\
 \x20 .data : {{ *(.data .data.*) }} > UDATA\n\
 \x20 .bss : {{ *(.bss .bss.*) }} > UDATA\n\
 }}\n",
-        slot_k = SLOT_SIZE / 1024
+        slot_k = slot_size / 1024
     );
     // cargo does not treat a linker script as an input to anything, so changing the
     // slot geometry regenerates this file and relinks nothing -- every binary would
@@ -518,9 +537,15 @@ SECTIONS {{\n\
         "// What the linker script above actually used. mm::psram_exec asserts against\n\
          // these, so a script that drifts from the slot pool fails the build rather\n\
          // than overflowing into the next slot at run time.\n\
-         pub const USERLAND_LINK_TEXT: u32 = 0x{LINK_TEXT:08x};\n\
-         pub const USERLAND_LINK_DATA: u32 = 0x{LINK_DATA:08x};\n\
-         pub const USERLAND_SLOT_SIZE: u32 = {SLOT_SIZE};\n"
+         pub const USERLAND_EXEC_POOL_NAME: &str = \"{pool_name}\";\n\
+         pub const USERLAND_EXEC_REGION_SIZE: u32 = {region_size};\n\
+         pub const USERLAND_LINK_TEXT: u32 = 0x{link_text:08x};\n\
+         pub const USERLAND_LINK_DATA: u32 = 0x{link_data:08x};\n\
+         pub const USERLAND_SLOT_SIZE: u32 = {slot_size};\n\
+         pub const USERLAND_SLOT_COUNT: u32 = {slot_count};\n",
+        pool_name = profile.name,
+        region_size = profile.region_size,
+        slot_count = profile.slot_count,
     )
     .unwrap();
     writeln!(f, "pub const USERLAND_BINARIES: &[(&str, &[u8])] = &[").unwrap();

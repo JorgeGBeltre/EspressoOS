@@ -1,3 +1,4 @@
+pub mod exec_pool_profile;
 pub mod heap;
 pub mod mpu;
 pub mod psram_exec;

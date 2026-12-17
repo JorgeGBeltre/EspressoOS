@@ -7,7 +7,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Review `docs/COMPATIBILITY.md` first to verify whether a capability is intentionally excluded due to ESP32-S3 NOMMU / 16 KB slot limits (e.g. `fork()` COW paging, dynamic `.so` `ld.so`, `cgroups`).
+        Review `docs/COMPATIBILITY.md` first to verify whether a capability is intentionally excluded due to ESP32-S3 NOMMU / PSRAM-Exec slot limits (32 KB default, 64 KB extended) (e.g. `fork()` COW paging, dynamic `.so` `ld.so`, `cgroups`).
         Use only synthetic files, usernames, and credentials in examples.
   - type: dropdown
     id: domain

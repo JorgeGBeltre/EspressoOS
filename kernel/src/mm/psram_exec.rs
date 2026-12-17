@@ -4,9 +4,16 @@ const MMU_ACCESS_SPIRAM: u32 = 1 << 15;
 
 pub const MMU_PAGE_SIZE: u32 = 0x1_0000;
 
-pub const USER_IBUS_BASE: u32 = 0x4280_0000;
+use super::exec_pool_profile::{self, ExecPoolProfile};
 
-pub const USER_REGION_SIZE: u32 = 0x10_0000;
+#[cfg(not(feature = "exec-pool-4mb"))]
+pub const ACTIVE_PROFILE: ExecPoolProfile = exec_pool_profile::EXEC_POOL_2MB;
+#[cfg(feature = "exec-pool-4mb")]
+pub const ACTIVE_PROFILE: ExecPoolProfile = exec_pool_profile::EXEC_POOL_4MB;
+
+pub const USER_IBUS_BASE: u32 = ACTIVE_PROFILE.ibus_base;
+
+pub const USER_REGION_SIZE: u32 = ACTIVE_PROFILE.region_size;
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -80,17 +87,19 @@ pub fn ibus_addr(offset: u32) -> u32 {
 // ---------------------------------------------------------------------------
 // Slot pool
 //
-// The reserved megabyte is split in half: the low 512 KB is the text image,
-// reachable for execution through the instruction-bus alias at USER_IBUS_BASE,
-// and the high 512 KB is the data image, addressed directly. A slot is one index
-// into both halves at once.
+// The reserved region comes from the shared profile in
+// `mm/exec_pool_profile.rs`, selected at build time: 2 MB (32 slots of 32 KB
+// per half) by default, or 4 MB (32 slots of 64 KB per half) with
+// `--features exec-pool-4mb`. The region is split in half: the low half is the
+// text image, reachable for execution through the instruction-bus alias at
+// USER_IBUS_BASE, and the high half is the data image, addressed directly. A
+// slot is one index into both halves at once.
 //
-// 16 KB per slot: the largest binary today is sh at 6061 B of text (2.7x
-// headroom), and the biggest p_align any of the ten segments declares is 4096,
-// which 16384 is a multiple of. The bias a slot implies is i * 16384, so it is
-// always a multiple of 4 -- which L32R needs, because it addresses its literal
-// pool as (label - ((PC + 3) & !3)) >> 2 and a bias that is not word-aligned
-// would shift that rounding and break every literal load.
+// The slot bias a slot implies is i * slot_size, so it is always a multiple of
+// 4 -- which L32R needs, because it addresses its literal pool as
+// (label - ((PC + 3) & !3)) >> 2 and a bias that is not word-aligned would
+// shift that rounding and break every literal load. The biggest p_align any
+// userland segment declares is 4096, which both slot sizes are multiples of.
 //
 // A binary can run in ANY slot, which is the whole point: two instances of the
 // same program can coexist. That works because the loader relocates with the
@@ -98,9 +107,9 @@ pub fn ibus_addr(offset: u32) -> u32 {
 // LLVM Xtensa backend refuses to emit it.
 // ---------------------------------------------------------------------------
 
-pub const SLOT_SIZE: u32 = 16 * 1024;
+pub const SLOT_SIZE: u32 = ACTIVE_PROFILE.slot_size;
 
-pub const SLOT_COUNT: u32 = 32;
+pub const SLOT_COUNT: u32 = ACTIVE_PROFILE.slot_count;
 
 /// Half the reserved region; the other half is the data image.
 const TEXT_REGION_SIZE: u32 = SLOT_SIZE * SLOT_COUNT;
@@ -108,6 +117,22 @@ const TEXT_REGION_SIZE: u32 = SLOT_SIZE * SLOT_COUNT;
 const _: () = assert!(TEXT_REGION_SIZE * 2 == USER_REGION_SIZE);
 const _: () = assert!(SLOT_COUNT <= 32, "the free bitmap is one u32");
 const _: () = assert!(SLOT_SIZE % 4 == 0, "slot bias must keep L32R literals valid");
+const _: () = assert!(USER_REGION_SIZE % MMU_PAGE_SIZE == 0);
+const _: () = assert!(USER_IBUS_BASE % MMU_PAGE_SIZE == 0);
+const _: () = assert!(USER_REGION_SIZE as usize <= crate::prelude::layout::PSRAM_SIZE);
+
+// Instruction-cache MMU entry i at 0x42000000 + i*64K shares its entry with
+// data address 0x3c000000 + i*64K. The window must start above the 8 MB PSRAM
+// window so remapping it cannot alias the kernel heap. 0x43800000 starts at
+// entry 384, whose data alias is 0x3d800000, past the 0x3c800000 end.
+const DROM_BASE: u32 = 0x3c00_0000;
+const IBUS_ENTRY0: u32 = (USER_IBUS_BASE - 0x4200_0000) / MMU_PAGE_SIZE;
+const IBUS_ALIAS_START: u32 = DROM_BASE + IBUS_ENTRY0 * MMU_PAGE_SIZE;
+const PSRAM_WINDOW_END: u32 = DROM_BASE + crate::prelude::layout::PSRAM_SIZE as u32;
+const _: () = assert!(
+    IBUS_ALIAS_START >= PSRAM_WINDOW_END,
+    "instruction-bus window aliases the PSRAM heap"
+);
 
 // The linker script kernel/build.rs writes has to describe the same geometry this
 // pool hands out. If it does not, a binary that outgrows a slot links fine and
@@ -115,6 +140,14 @@ const _: () = assert!(SLOT_SIZE % 4 == 0, "slot bias must keep L32R literals val
 const _: () = assert!(
     SLOT_SIZE == crate::userland_bin::USERLAND_SLOT_SIZE,
     "userland linker script slot size disagrees with the pool"
+);
+const _: () = assert!(
+    SLOT_COUNT == crate::userland_bin::USERLAND_SLOT_COUNT,
+    "userland linker script slot count disagrees with the pool"
+);
+const _: () = assert!(
+    USER_REGION_SIZE == crate::userland_bin::USERLAND_EXEC_REGION_SIZE,
+    "userland linker script region size disagrees with the pool"
 );
 const _: () = assert!(
     USER_IBUS_BASE == crate::userland_bin::USERLAND_LINK_TEXT,

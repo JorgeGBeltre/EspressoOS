@@ -61,7 +61,7 @@ fn main() -> ! {
 
     let (psram_base, psram_len) = esp_hal::psram::psram_raw_parts(&peripherals.PSRAM);
 
-    let user_psram_size = 1024 * 1024;
+    let user_psram_size = mm::psram_exec::USER_REGION_SIZE as usize;
     let heap_psram_base = unsafe { psram_base.add(user_psram_size) };
     let heap_psram_len = psram_len - user_psram_size;
 
@@ -70,8 +70,11 @@ fn main() -> ! {
 
     mm::psram_exec::set_data_base(psram_base as usize as u32);
     println!(
-        "[kernel] PSRAM added to heap: {} bytes @ {:p} (1MB reserved for Userland @ {:p})",
-        heap_psram_len, heap_psram_base, psram_base
+        "[kernel] PSRAM added to heap: {} bytes @ {:p} ({}MB reserved for Userland @ {:p})",
+        heap_psram_len,
+        heap_psram_base,
+        user_psram_size / (1024 * 1024),
+        psram_base
     );
 
     let user_pages = (user_psram_size / mm::psram_exec::MMU_PAGE_SIZE as usize) as u32;
@@ -243,7 +246,12 @@ fn main() -> ! {
     let _ = vfs::symlink("/run/lock", "/var/lock");
 
     klog::log_msg("EspressoOS 0.2.0-dev (xtensa-esp32s3-none-elf) kernel initialized");
-    klog::log_msg("Memory: 128 KB SRAM heap + 8 MB Octal PSRAM (32 x 32 KB PSRAM-Exec slots)");
+    klog::log_msg(&alloc::format!(
+        "Memory: 128 KB SRAM heap + 8 MB Octal PSRAM ({} x {} KB PSRAM-Exec slots, {} profile)",
+        mm::psram_exec::SLOT_COUNT,
+        mm::psram_exec::SLOT_SIZE / 1024,
+        mm::psram_exec::ACTIVE_PROFILE.name
+    ));
     klog::log_msg("VFS: mounted devfs, espfs (/), littlefs (/mnt/lfs), ramfs (/tmp, /run, /mnt), procfs, sysfs");
     BOOT_VFS_MS.store(
         arch::xtensa::timer::uptime_ms() as u32,

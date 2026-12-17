@@ -32,7 +32,7 @@
 <!-- Describe implementation, architectural boundaries, and relevant design decisions. -->
 
 ## Hardware, slot, and flash impact
-<!-- Report userland ITEXT/UDATA slot usage (must fit <= 16 KB each), factory image size,
+<!-- Report userland ITEXT/UDATA slot usage (must fit <= 32 KB each by default, or <= 64 KB with exec-pool-4mb), factory image size,
 SRAM/PSRAM heap impact, or feature-gate impact (`smp`, `pms`). If not applicable, write "Not applicable". -->
 
 ## Security impact
@@ -52,7 +52,7 @@ Commands executed and results (`Passed`, `Failed`, `Blocked by environment`, or 
 
 - [ ] Host regression tests added or updated (`tools/tests/`).
 - [ ] `python tools/tests/run_all.py` passes.
-- [ ] `cargo build --release` compiles kernel and all userland ELFs within 16 KB `ITEXT`/`UDATA` slots.
+- [ ] `cargo build --release` compiles kernel and all userland ELFs within the active profile's `ITEXT`/`UDATA` slots (32 KB default, 64 KB with `exec-pool-4mb`).
 - [ ] `cargo check --release --features "smp pms"` passes where relevant.
 - [ ] Verified on physical ESP32-S3-WROOM-1-N16R8 hardware (or explicitly noted if hardware was unavailable).
 - [ ] Failure and boundary cases considered.
@@ -81,7 +81,7 @@ Testing notes:
 - [ ] Changes are focused and avoid unrelated refactoring or unpinned HAL upgrades.
 
 ### Memory & hardware honesty
-- [ ] Every modified/new userland binary fits strictly within `16 KB ITEXT` and `16 KB UDATA`.
+- [ ] Every modified/new userland binary fits strictly within the active profile's `ITEXT` and `UDATA` slot budget (32 KB default, 64 KB with `exec-pool-4mb`).
 - [ ] No unsupported MMU virtual-memory or binary Linux claims introduced.
 - [ ] Stack bounds and cache coherence (`PSRAM-Exec`) preserved where relevant.
 

@@ -17,12 +17,12 @@ You can report reproducible defects, propose hardware-feasible enhancements, imp
 ## 3. Architecture and Boundaries
 The project has two primary execution surfaces separated by the CPU `syscall` trap ABI (`EXCCAUSE = 1`, syscalls `0..=49`):
 - **Kernel (`kernel/`):** `no_std` + `alloc` monolithic modular kernel managing Xtensa context switching, SYSTIMER preemption, SRAM/PSRAM heaps, the 32-slot PSRAM-Exec pool, VFS (`DevFs`, `ProcFs`, `SysFs`, `RamFs`, `EspFs`, `LittleFs`), hardware drivers (`/dev/*` `ioctl` pattern), networking (`esp-wifi` + `smoltcp`), SSH-2.0 transport, persistent `ECDP` userland fault coredumps, and A/B OTA partitions.
-- **Userland (`userland/libc` and `userland/apps`):** standalone `#![no_std]` `#![no_main]` Xtensa ELF32 executables linked against `.slots/espresso.x`, compacted at build time (`kernel/build.rs::compact_elf`) with an `ESPF` relocation fixup trailer, and loaded dynamically into PSRAM-Exec slots (`16 KB ITEXT` + `16 KB UDATA` per slot).
+- **Userland (`userland/libc` and `userland/apps`):** standalone `#![no_std]` `#![no_main]` Xtensa ELF32 executables linked against `.slots/espresso.x`, compacted at build time (`kernel/build.rs::compact_elf`) with an `ESPF` relocation fixup trailer, and loaded dynamically into PSRAM-Exec slots (32 KB `ITEXT` + `UDATA` per slot by default; 64 KB with `--features exec-pool-4mb`).
 
 Rules:
 - Never enable `std` or `getrandom` in kernel or userland crates; all cryptographic entropy must come from the hardware TRNG (`esp_hal::rng::Rng` or `/dev/urandom`).
 - Do not link kernel modules directly into userland binaries; all privilege transitions must cross the documented syscall or `/dev/*` `ioctl` ABI.
-- Keep every userland binary strictly within its `16 KB` instruction (`ITEXT`) and `16 KB` data/BSS (`UDATA`) PSRAM-Exec slot budget.
+- Keep every userland binary strictly within its profile's instruction (`ITEXT`) and data/BSS (`UDATA`) PSRAM-Exec slot budget: 32 KB each by default, 64 KB each under `--features exec-pool-4mb`.
 - Validate every userland pointer and length crossing a syscall or `ioctl` boundary with `validate_user` / `validate_user_mut` using checked arithmetic.
 - Return `KResult<T>` errors (`-EFAULT`, `-EPERM`, `-EINVAL`, `-ENOENT`, etc.) in runtime kernel paths instead of calling `unwrap()`, `expect()`, `todo!()`, or `panic!`.
 - Respect kernel mutex lock ordering (never acquire `PROCESS_TABLE` or `SCHED` while holding `PROCESS_FD_TABLES` or `SESSIONS`).

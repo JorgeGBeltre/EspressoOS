@@ -68,7 +68,7 @@ jobs:
           chmod +x "$HOME/.cargo/bin/espflash"
           rm -f /tmp/espflash.zip
 
-      - name: Compilar Firmware Xtensa ESP32-S3 y verificar features (SMP, PMS, flash-8mb)
+      - name: Compilar Firmware Xtensa ESP32-S3 y verificar features (SMP, PMS, flash-8mb, exec-pool-4mb)
         run: |
           set -euo pipefail
           export PATH="$HOME/.cargo/bin:$PATH"
@@ -79,6 +79,8 @@ jobs:
           cargo build --release
           cargo check --release --features "smp pms"
           cargo check --release --features "flash-8mb"
+          cargo check --release --features "exec-pool-4mb"
+          cargo check --release --features "smp pms exec-pool-4mb"
 
           mkdir -p ci-artifacts
           cp target/xtensa-esp32s3-none-elf/release/kernel ci-artifacts/kernel.elf

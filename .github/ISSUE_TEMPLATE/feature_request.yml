@@ -8,7 +8,7 @@ body:
     attributes:
       value: |
         For substantial syscall ABI, filesystem, or architectural changes, consider opening a discussion first.
-        Ensure proposals account for ESP32-S3 physical constraints (NOMMU, 512 KB SRAM, 8 MB Octal PSRAM, 16 KB PSRAM-Exec slots).
+        Ensure proposals account for ESP32-S3 physical constraints (NOMMU, 512 KB SRAM, 8 MB Octal PSRAM, 32 KB default or 64 KB extended PSRAM-Exec slots).
   - type: textarea
     id: problem
     attributes:
@@ -51,7 +51,7 @@ body:
     id: hardware_feasibility
     attributes:
       label: NOMMU and resource budget assessment
-      description: How does this fit within flat NOMMU addressing, 16 KB ITEXT/UDATA userland slots, and flash/heap budgets?
+      description: How does this fit within flat NOMMU addressing, 32 KB default / 64 KB extended ITEXT/UDATA userland slots, and flash/heap budgets?
   - type: textarea
     id: compatibility
     attributes:

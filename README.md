@@ -66,9 +66,9 @@ EspressoOS boots and executes on physical ESP32-S3 hardware. The system acquires
 
 - **Compilation & Linking**: Clean compilation in `--release` mode for `xtensa-esp32s3-none-elf`.
 - **Kernel Boot**: HAL initialization, 128 KB SRAM internal heap, VFS mounts (`/` EspFs on flash, `/tmp` and `/run` ramfs in RAM, `/mnt/lfs` LittleFs on NOR flash, `/dev` devfs, `/proc` procfs, `/sys` sysfs), and Linux From Scratch (LFS 13.1) FHS symlinks (`/var/run -> /run`, `/var/lock -> /run/lock`, `/etc/mtab -> /proc/self/mounts`).
-- **PSRAM Execution (PSRAM-Exec)**: 8 MB PSRAM carve-up with 1 MB reserved for code execution on the instruction bus (`0x42800000`). Boot selftest verifies instruction execution in PSRAM returning code 42.
+- **PSRAM Execution (PSRAM-Exec)**: 8 MB PSRAM carve-up selected at build time: the 2 MB standard profile reserves 32 slots of 32 KB per half (`6 MB` heap), and `--features exec-pool-4mb` selects the 4 MB extended profile with 32 slots of 64 KB per half (`4 MB` heap). Both map the text half on the instruction bus at `0x43800000`. Boot selftest verifies instruction execution in PSRAM returning code 42.
 - **Preemptive Multitasking & Deterministic Scheduling**: Scheduler driven by SYSTIMER at 100 Hz, 50 ms quantum, and Model B in-ISR context switching. By default, the scheduler operates on Core 0 (ProCpu), ensuring deterministic, jitter-free timing for `esp-wifi` MAC/PHY interrupts and avoiding cross-core bus contention. Opt-in dual-core SMP dispatching is available via `--features smp`. Automatic reparenting of orphan processes to PID 1 (`init-sup`) and non-blocking zombie reaping with `waitpid` (`WNOHANG`), preventing PSRAM-Exec slot leaks.
-- **Dynamic Userland ELFs**: Suite of **210 ELF binaries** (plus canonical `/bin` symlinks `[`, `gunzip`, `zcat`, `lastb`, `egrep`, `fgrep`) executing from PSRAM with `argv` support, 32-slot pool, build-time `PT_LOAD` + `SHF_ALLOC` ELF compaction (`51.69%` of the 4 MB `factory` partition), and load-time relocation without requiring Position Independent Code (PIC).
+- **Dynamic Userland ELFs**: Suite of **210 ELF binaries** (plus canonical `/bin` symlinks `[`, `gunzip`, `zcat`, `lastb`, `egrep`, `fgrep`) executing from PSRAM with `argv` support, 32-slot pool (32 KB or 64 KB per half by profile), build-time `PT_LOAD` + `SHF_ALLOC` ELF compaction (`51.69%` of the 4 MB `factory` partition), and load-time relocation without requiring Position Independent Code (PIC).
 - **Wi-Fi + TCP/IP Stack**: Station (STA) mode, DHCP client, and active TCP/IP stack (`smoltcp`). Runtime Wi-Fi scan, connect, and disconnect. Credential persistence in flash NVS sector 0 (`0x0000_9000`).
 - **Hardened SSH-2.0 Server**: Server supporting curve25519-sha256, ssh-ed25519, and chacha20-poly1305@openssh.com.
   - **Persistent Host Key**: Unique Ed25519 host key generated via hardware TRNG on first boot and persisted to NVS flash sector 1 (`0x0000_A000`, `ESHK` format).
@@ -114,7 +114,7 @@ Module tree declared in `kernel/src/main.rs`: `arch`, `coredump`, `drivers`, `fs
 Entry point located in `kernel/src/main.rs` (`#[esp_hal::main] fn main() -> !`):
 
 1. **HAL Init**: `esp_hal::init` at max clock frequency (`CpuClock::max()`) and 8 MB Octal PSRAM initialization.
-2. **PSRAM Carve-up**: 1 MB reserved at PSRAM base for userland executable slot pool (`psram_exec::set_data_base`). Remaining ~7 MB added to kernel heap (`mm::heap::add_psram`).
+2. **PSRAM Carve-up**: 2 MB reserved at PSRAM base for the default userland executable slot pool (4 MB with `--features exec-pool-4mb`) via the shared `mm::exec_pool_profile` geometry (`psram_exec::set_data_base`). The remaining 6 MB (4 MB extended) is added to the kernel heap (`mm::heap::add_psram`).
 3. **PSRAM-Exec Verification**: Instruction mapping (`map_instruction`) and `selftest()` execution, copying a `movi a2, 42 / ret` template into a slot, syncing caches, and asserting return value 42.
 4. **Core Driver Init**: Power management (`power`), UART (`uart`), interrupts (`arch::xtensa::interrupts::init`).
 5. **VFS Mounts**:
@@ -138,17 +138,18 @@ Entry point located in `kernel/src/main.rs` (`#[esp_hal::main] fn main() -> !`):
 
 Memory layout defined in `kernel/src/prelude.rs` (`layout`).
 
-- **Kernel Heap** (`kernel/src/mm/heap.rs`): Uses `esp_alloc::HEAP` combining 128 KB internal SRAM and ~7 MB external PSRAM. Heap stats are exposed via `/bin/free` and `/proc/meminfo`.
-- **PSRAM Executable Slot Pool** (`kernel/src/mm/psram_exec.rs`): Reserved 1 MB region split into:
-  - 512 KB text region (mapped on instruction bus at `0x42800000`).
-  - 512 KB data region (addressed at `0x3c170000`).
-  - Assigned as 32 independent slots of 16 KB each. Managed via lock-free atomic bitmasks (`AtomicU32`).
+- **Kernel Heap** (`kernel/src/mm/heap.rs`): Uses `esp_alloc::HEAP` combining 128 KB internal SRAM and the remaining external PSRAM (6 MB with the default 2 MB pool, 4 MB with the 4 MB extended pool). Heap stats are exposed via `/bin/free` and `/proc/meminfo`.
+- **PSRAM Executable Slot Pool** (`kernel/src/mm/psram_exec.rs`, geometry shared with `kernel/src/mm/exec_pool_profile.rs` and `kernel/build.rs`): the build-time profile selects:
+  - **Default (`2 MB standard`)**: 2 MB reserved region split into a 1 MB text half and 1 MB data half, assigned as 32 independent slots of 32 KB each (6 MB PSRAM left for the kernel heap).
+  - **Extended (`--features exec-pool-4mb`, `4 MB extended`)**: 4 MB reserved region split into a 2 MB text half and 2 MB data half, assigned as 32 independent slots of 64 KB each (4 MB heap).
+  - The text half is mapped on the instruction bus at `0x43800000`; the data half is addressed directly from the runtime PSRAM base plus the text-half size. Userland links its data image at `0x3c170000` and the loader applies the runtime data bias.
+  - Slots are managed via lock-free atomic bitmasks (`AtomicU32`).
   - Code is written through data alias and executed through instruction bus alias, maintaining cache coherence via `Cache_WriteBack_All` and `Cache_Invalidate_ICache_All`.
 - **Memory Model & Architecture (NOMMU)**:
   - Operates on a single flat physical address space without MMU virtual paging.
   - Task stacks are dynamically allocated from the kernel heap and monitored for stack overflow via the hardware `ASSIST_DEBUG` peripheral (`core_0_sp_min` and `core_0_sp_max` registers).
   - Task stacks are painted with `0xDEADBEEF` at creation; `stack_high_water()` monitors peak stack usage, requiring at least a 25% free margin.
-  - **PSRAM-Exec Slot Isolation**: 32 independent slots of 16 KB in PSRAM enforce execution boundaries for userland ELF binaries.
+  - **PSRAM-Exec Slot Isolation**: 32 independent slots of 32 KB (default) or 64 KB (`exec-pool-4mb`) per half in PSRAM enforce execution boundaries for userland ELF binaries.
   - **Syscall Pointer Validation**: The `validate_user(ptr, len)` routine validates every pointer crossing the syscall boundary, guaranteeing user processes can only read and write within their designated stack range or their process PSRAM data slot.
 - **Hardware PMS (Experimental)** (`kernel/src/mm/mpu.rs`):
   - Optional feature gated under `--features pms` for experimenting with Permission Management System / World Controller privilege separation.
@@ -426,6 +427,7 @@ The following feature flags are available in `kernel/Cargo.toml`:
 | `diag-ble-sync` | *Disabled* | Diagnostic feature for synchronous BLE execution. |
 | `diag-32k-stack` | *Disabled* | Increases default task stack size to 32 KB for diagnostic testing. |
 | `flash-8mb` | *Disabled* | Selects the 8 MB flash layout (`partitions-8mb.csv`) instead of the default 16 MB one; see [8 MB boards](#8-mb-boards-xiao-esp32-s3). |
+| `exec-pool-4mb` | *Disabled* | Selects the 4 MB extended PSRAM execution pool (32 slots of 64 KB per half, 4 MB heap) instead of the default 2 MB standard profile (32 slots of 32 KB per half, 6 MB heap). |
 
 #### Compiling with Custom Profiles:
 
@@ -441,6 +443,9 @@ cargo run --release --features pms
 
 # Complete Subsystems Profile (Dual-core SMP + PMS Hardware Protection):
 cargo run --release --features "smp pms"
+
+# Extended 4 MB PSRAM-Exec pool (64 KB ITEXT/UDATA per slot, 4 MB heap):
+cargo run --release --features exec-pool-4mb
 ```
 
 #### 8 MB boards (XIAO ESP32-S3)
@@ -469,8 +474,8 @@ Changing layout on a device that already holds a 16 MB install means reflashing;
 ### 4.5 Expected serial output
 
 ```text
-[kernel] PSRAM added to heap: 7340032 bytes @ 0x3c1f0000 (1MB reserved for Userland @ 0x3c0f0000)
-[psram-exec] reserved PSRAM mapped to the instruction bus @ 0x42800000 (16 pages)
+[kernel] PSRAM added to heap: 6291456 bytes @ 0x3c2f0000 (2MB reserved for Userland @ 0x3c0f0000)
+[psram-exec] reserved PSRAM mapped to the instruction bus @ 0x43800000 (32 pages)
 [psram-exec] OK: code EXECUTED from PSRAM returned 42 (expected 42)
 
 ========================================
@@ -829,11 +834,14 @@ Selected with `--features flash-8mb` (constants in `kernel/src/prelude.rs`, tabl
 ### SRAM and PSRAM Memory Layout
 - **Internal SRAM (512 KB)**: 128 KB allocated to internal kernel heap; remainder used for system stack and vendor Wi-Fi/Bluetooth buffers.
 - **External Octal PSRAM (8 MB)**:
-  - ~7 MB dedicated to dynamic kernel heap.
-  - 1 MB reserved for userland execution pool (`psram_exec`):
-    - Executable text mapping on instruction bus: `0x42800000` (512 KB).
-    - Data mapping on data bus: `0x3c170000` (512 KB).
-    - 32 slots of 16 KB.
+  - **Default 2 MB profile**: 6 MB dynamic kernel heap; 2 MB userland execution pool (`psram_exec`):
+    - Text half on instruction bus: `0x43800000` (1 MB).
+    - Data half on data bus: runtime PSRAM base + 1 MB (linked at `0x3c170000`, 1 MB).
+    - 32 slots of 32 KB per half.
+  - **Extended 4 MB profile (`--features exec-pool-4mb`)**: 4 MB dynamic kernel heap; 4 MB pool:
+    - Text half on instruction bus: `0x43800000` (2 MB).
+    - Data half on data bus: runtime PSRAM base + 2 MB (linked at `0x3c170000`, 2 MB).
+    - 32 slots of 64 KB per half.
 
 ---
 

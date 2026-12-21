@@ -265,6 +265,8 @@ impl<'s> Transport for TcpTransport<'s> {
         self.sock.send_slice(buf).map_err(|_| KError::IoError)
     }
     fn close(&mut self) {
+        // A lost final ACK must not keep the only SSH socket in CLOSING forever.
+        self.sock.set_timeout(Some(smoltcp::time::Duration::from_secs(2)));
         self.sock.close();
     }
 }
@@ -739,6 +741,7 @@ pub fn net_task(_arg: usize) {
                 let sock = sockets.get_mut::<tcp::Socket>(ssh_handle);
 
                 if !sock.is_open() {
+                    sock.set_timeout(None);
                     let _ = sock.listen(SSH_PORT);
                     if ssh_active {
                         // The socket went away without a clean SSH close. Tear the
@@ -752,11 +755,14 @@ pub fn net_task(_arg: usize) {
                     && (!sock.is_active()
                         || (sock.may_send() && !sock.may_recv() && sock.recv_queue() == 0))
                 {
-                    sock.close();
+                    TcpTransport { sock }.close();
                     ssh_conn.shutdown();
                     ssh_active = false;
                 }
-                if sock.is_active() && !ssh_active {
+                // is_active() also covers TCP teardown. Start SSH only on a new connection.
+                if !ssh_active
+                    && matches!(sock.state(), tcp::State::SynReceived | tcp::State::Established)
+                {
                     ssh_conn = Connection::new(HwRng::new(rng));
                     ssh_active = true;
                 }

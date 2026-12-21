@@ -721,6 +721,8 @@ The system includes **210 userland binaries** in `/bin` (plus 6 canonical symlin
 - Serial Console (`/bin/sh`): `EspressoOS:~$`
 - SSH Session (`/bin/sh` over SSH): `youareme@EspressoOS:~$` (or authenticated username).
 
+After five minutes without input from the client, the SSH server sends `Session idle timeout (300s)` before closing. If the transport cannot accept the full message, the server retries the remaining bytes for up to 1.5 seconds. Run `python tools/tests/ssh_idle_timeout.py board` with a key-based SSH alias to check the reason reported by OpenSSH.
+
 ### Redirection
 Input, output, and error redirection uses `<` (stdin), `>` (truncate stdout), `>>` (append stdout), `2>` (stderr to file), and `2>&1` (merge stderr into stdout), modifying child file descriptor mappings on `spawn`.
 

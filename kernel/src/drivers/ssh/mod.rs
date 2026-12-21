@@ -34,6 +34,7 @@ const MAX_RX_BUFFER_SIZE: usize = 8192;
 const SSH_MSG_USERAUTH_PK_OK: u8 = 60;
 
 const MAX_AUTH_ATTEMPTS: u32 = 6;
+const CLOSE_GRACE_MS: u64 = 1_500;
 
 const DISCONNECT_KEY_EXCHANGE_FAILED: u32 = 3;
 const DISCONNECT_PROTOCOL_ERROR: u32 = 2;
@@ -55,6 +56,7 @@ pub enum State {
     Encrypted,
     UserAuth,
     Session,
+    Disconnecting,
     Closed,
 }
 
@@ -202,8 +204,11 @@ impl Connection {
     }
 
     pub fn pump<T: Transport>(&mut self, t: &mut T, host: &HostKey) -> KResult<()> {
-        if self.state == State::Closed {
-            return Ok(());
+        match self.state {
+            State::Closed => return Ok(()),
+            // Retry only unsent bytes. Never queue a second disconnect or process more input.
+            State::Disconnecting => return self.flush(t),
+            _ => {}
         }
 
         let now = crate::arch::xtensa::timer::uptime_ms();
@@ -211,13 +216,13 @@ impl Connection {
         // Timeout de autenticación: cierra la conexión si no se autentica en 60s
         if !self.authed && now >= self.conn_start_ms.saturating_add(60_000) {
             self.disconnect(DISCONNECT_PROTOCOL_ERROR, "Authentication timeout (60s)")?;
-            return Ok(());
+            return self.flush(t);
         }
 
         // Timeout de inactividad de sesión interactiva: desconecta tras 300s (5m) de silencio
         if self.state == State::Session && now >= self.last_activity_ms.saturating_add(300_000) {
             self.disconnect(DISCONNECT_BY_APPLICATION, "Session idle timeout (300s)")?;
-            return Ok(());
+            return self.flush(t);
         }
 
         if !self.started {
@@ -245,7 +250,7 @@ impl Connection {
             }
         }
 
-        while self.state != State::Closed {
+        while !matches!(self.state, State::Disconnecting | State::Closed) {
             let payload = match self.next_packet()? {
                 Some(p) => p,
                 None => break,
@@ -262,7 +267,7 @@ impl Connection {
                 self.close_channel_from_shell()?;
                 self.closing = true;
                 self.closing_deadline =
-                    crate::arch::xtensa::timer::uptime_ms().saturating_add(1500);
+                    crate::arch::xtensa::timer::uptime_ms().saturating_add(CLOSE_GRACE_MS);
             }
 
             if self.closing && crate::arch::xtensa::timer::uptime_ms() >= self.closing_deadline {
@@ -298,9 +303,6 @@ impl Connection {
     }
 
     fn flush<T: Transport>(&mut self, t: &mut T) -> KResult<()> {
-        if self.tx.is_empty() {
-            return Ok(());
-        }
         let mut sent = 0;
         while sent < self.tx.len() {
             match t.write(&self.tx[sent..]) {
@@ -312,6 +314,12 @@ impl Connection {
         }
         if sent > 0 {
             self.tx.drain(0..sent);
+        }
+        if self.state == State::Disconnecting
+            && (self.tx.is_empty()
+                || crate::arch::xtensa::timer::uptime_ms() >= self.closing_deadline)
+        {
+            self.state = State::Closed;
         }
         Ok(())
     }
@@ -894,9 +902,11 @@ impl Connection {
             .put_string(b"");
         let p = w.into_bytes();
 
-        let _ = self.send_packet(&p);
+        self.send_packet(&p)?;
         self.close_shell();
-        self.state = State::Closed;
+        self.state = State::Disconnecting;
+        self.closing_deadline =
+            crate::arch::xtensa::timer::uptime_ms().saturating_add(CLOSE_GRACE_MS);
         Ok(())
     }
 }

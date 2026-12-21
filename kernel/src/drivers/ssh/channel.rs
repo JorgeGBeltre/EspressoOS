@@ -166,6 +166,10 @@ impl Channel {
         }
     }
 
+    pub fn shell_exit_status(&self) -> Option<u32> {
+        *self.shell.as_ref()?.chan.shell_exit_status.lock()
+    }
+
     pub fn has_output(&self) -> bool {
         match &self.shell {
             Some(s) => s.chan.has_output(),
@@ -228,7 +232,11 @@ fn ssh_shell_entry(arg: usize) {
     };
 
     let exit_code = crate::shell::run_userland(&shell_prog, user.as_deref());
-    if exit_code < 0 {
+    if exit_code >= 0 {
+        if let Some(chan) = session::get(chan_id) {
+            *chan.shell_exit_status.lock() = Some(exit_code as u32);
+        }
+    } else {
         // Never drop an unprivileged remote SSH user into the in-kernel emergency shell,
         // whose built-in commands call hardware/OTA/reset routines directly.
         if scheduler::process::caller_creds().0 == 0 {

@@ -44,6 +44,9 @@ pub struct SessionChannel {
     /// Foreground process group id for TTY job control (`0` = interactive shell owns TTY).
     fg_pgid: AtomicU32,
 
+    // The SSH channel outlives the shell process, which may already have been reaped.
+    pub(crate) shell_exit_status: Mutex<Option<u32>>,
+
     open: AtomicBool,
 }
 
@@ -287,6 +290,7 @@ pub fn create(kind: ChannelKind, user: Option<String>) -> Arc<SessionChannel> {
         to_session: Mutex::new(VecDeque::new()),
         from_session: Mutex::new(VecDeque::new()),
         fg_pgid: AtomicU32::new(0),
+        shell_exit_status: Mutex::new(None),
         open: AtomicBool::new(true),
     });
     SESSIONS.lock().insert(id, chan.clone());

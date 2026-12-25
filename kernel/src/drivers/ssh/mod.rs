@@ -220,7 +220,10 @@ impl Connection {
         }
 
         // Timeout de inactividad de sesión interactiva: desconecta tras 300s (5m) de silencio
-        if self.state == State::Session && now >= self.last_activity_ms.saturating_add(300_000) {
+        if self.state == State::Session
+            && !self.closing
+            && now >= self.last_activity_ms.saturating_add(300_000)
+        {
             self.disconnect(DISCONNECT_BY_APPLICATION, "Session idle timeout (300s)")?;
             return self.flush(t);
         }

@@ -47,6 +47,9 @@ pub struct SessionChannel {
     // The SSH channel outlives the shell process, which may already have been reaped.
     pub(crate) shell_exit_status: Mutex<Option<u32>>,
 
+    // True only for interactive `"shell"` requests (eligible for root console fallback).
+    pub(crate) interactive_shell: AtomicBool,
+
     open: AtomicBool,
 }
 
@@ -291,6 +294,7 @@ pub fn create(kind: ChannelKind, user: Option<String>) -> Arc<SessionChannel> {
         from_session: Mutex::new(VecDeque::new()),
         fg_pgid: AtomicU32::new(0),
         shell_exit_status: Mutex::new(None),
+        interactive_shell: AtomicBool::new(false),
         open: AtomicBool::new(true),
     });
     SESSIONS.lock().insert(id, chan.clone());

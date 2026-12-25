@@ -248,6 +248,36 @@ class TestSshReconnectLifecycle(unittest.TestCase):
         self.assertEqual(sock.abort_calls, 1)
         self.assertEqual(sock.state, "Listen")
 
+    def test_dual_listener_pool_accepts_instant_0ms_reconnect_during_fin_teardown(self):
+        """SSH_LISTENER_SLOTS = 2 keeps slot 1 in Listen while slot 0 drains FIN/CLOSING."""
+        slots = [SshListenerHarness(FakeTcpSocket()) for _ in range(2)]
+
+        # Session 1 connects on slot 0 and finishes, entering FinWait1/Closing.
+        slots[0].sock.state = "Established"
+        for s in slots:
+            s.step(now_ms=1_000)
+        self.assertTrue(slots[0].ssh_active)
+        self.assertEqual(slots[1].sock.state, "Listen")
+
+        slots[0].ssh_closed = True
+        for s in slots:
+            s.step(now_ms=1_500)
+        slots[0].sock.state = "Closing"
+
+        # Immediately at 1,500 ms (0 ms wait!), Session 2 arrives on standby slot 1.
+        slots[1].sock.state = "Established"
+        for s in slots:
+            s.step(now_ms=1_500)
+        self.assertTrue(slots[1].ssh_active)
+        self.assertEqual(slots[1].connections_created, 1)
+        self.assertEqual(slots[0].sock.state, "Closing")
+
+        # Slot 0 cleans up at 3,500 ms without disturbing active Session 2 on slot 1.
+        for s in slots:
+            s.step(now_ms=3_500)
+        self.assertEqual(slots[0].sock.state, "Listen")
+        self.assertTrue(slots[1].ssh_active)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

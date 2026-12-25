@@ -1,7 +1,10 @@
 #![no_std]
 #![no_main]
 
-use libc::{arg, close, getcwd_str, open, print, println, read, spawn, waitpid, O_RDONLY, PATH_MAX};
+use libc::{
+    arg, close, env_file_path, getcwd_str, open, print, println, read, spawn, waitpid, O_RDONLY,
+    PATH_MAX,
+};
 
 #[no_mangle]
 pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
@@ -37,7 +40,8 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     let cwd = getcwd_str(&mut cwd_buf).unwrap_or("/");
     let mut has_pwd = false;
 
-    let fd = open("/run/sh.env", O_RDONLY);
+    let mut pbuf = [0u8; 32];
+    let fd = open(env_file_path(&mut pbuf), O_RDONLY);
     if fd >= 0 {
         let mut buf = [0u8; 1024];
         let n = read(fd as i32, &mut buf);

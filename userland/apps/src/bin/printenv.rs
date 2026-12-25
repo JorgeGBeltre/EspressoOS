@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use libc::{arg, close, getcwd_str, open, println, read, O_RDONLY, PATH_MAX};
+use libc::{arg, close, env_file_path, getcwd_str, open, println, read, O_RDONLY, PATH_MAX};
 
 const DEFAULT_ENV: &[(&str, &str)] = &[
     ("PATH", "/bin"),
@@ -32,7 +32,8 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
 
     let mut ebuf = [0u8; 1024];
     let mut elen = 0usize;
-    let fd = open("/run/sh.env", O_RDONLY);
+    let mut pbuf = [0u8; 32];
+    let fd = open(env_file_path(&mut pbuf), O_RDONLY);
     if fd >= 0 {
         let n = read(fd as i32, &mut ebuf);
         close(fd as i32);

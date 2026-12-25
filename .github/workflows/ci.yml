@@ -78,14 +78,23 @@ jobs:
           cp kernel/src/wifi_credentials.rs.example kernel/src/wifi_credentials.rs
           cargo build --release
           cargo check --release --features "smp pms"
-          cargo check --release --features "flash-8mb"
-          cargo check --release --features "exec-pool-4mb"
-          cargo check --release --features "smp pms exec-pool-4mb"
 
           mkdir -p ci-artifacts
           cp target/xtensa-esp32s3-none-elf/release/kernel ci-artifacts/kernel.elf
           cp partitions.bin ci-artifacts/partitions.bin
           cp partitions.csv ci-artifacts/partitions.csv
+
+          cargo build --release --features "flash-8mb"
+          espflash save-image \
+            --chip esp32s3 \
+            --flash-size 8mb \
+            --partition-table partitions-8mb.csv \
+            --skip-update-check \
+            target/xtensa-esp32s3-none-elf/release/kernel \
+            /tmp/espressoos-factory-8mb-check.bin
+
+          cargo check --release --features "exec-pool-4mb"
+          cargo check --release --features "smp pms exec-pool-4mb"
 
           espflash save-image \
             --chip esp32s3 \
@@ -94,8 +103,10 @@ jobs:
             --skip-update-check \
             ci-artifacts/kernel.elf \
             /tmp/espressoos-factory-check.bin
-          ESPRESSO_APP_BIN=/tmp/espressoos-factory-check.bin python tools/tests/flash_layout_tests.py
-          rm -f /tmp/espressoos-factory-check.bin
+          ESPRESSO_APP_BIN=/tmp/espressoos-factory-check.bin \
+          ESPRESSO_APP_BIN_8MB=/tmp/espressoos-factory-8mb-check.bin \
+            python tools/tests/flash_layout_tests.py
+          rm -f /tmp/espressoos-factory-check.bin /tmp/espressoos-factory-8mb-check.bin
 
       - name: Subir artefactos compilados para Release
         if: github.event_name != 'pull_request'

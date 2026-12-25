@@ -766,6 +766,10 @@ impl Connection {
             let cols = r.get_u32()?;
             let rows = r.get_u32()?;
             (cols, rows)
+        } else if req_type == b"window-change" {
+            let cols = r.get_u32().unwrap_or(80);
+            let rows = r.get_u32().unwrap_or(24);
+            (cols, rows)
         } else if req_type == b"exec" {
             if let Ok(cmd) = r.get_string() {
                 exec_cmd = Some(cmd.to_vec());

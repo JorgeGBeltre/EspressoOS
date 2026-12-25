@@ -2,9 +2,9 @@
 #![no_main]
 
 use libc::{
-    arg, chdir, close, dup2, getcwd, getpid, open, pipe, read, readdir, setpgid, spawn, tcsetpgrp,
-    umask, uptime_ms, waitpid, write, yield_now, O_APPEND, O_CREATE, O_RDONLY, O_TRUNC, O_WRONLY,
-    PATH_MAX, WNOHANG,
+    arg, chdir, chmod, close, dup2, env_file_path, getcwd, getpid, getuid, open, pipe, read,
+    readdir, setpgid, spawn, tcsetpgrp, umask, uptime_ms, waitpid, write, yield_now, O_APPEND,
+    O_CREATE, O_RDONLY, O_TRUNC, O_WRONLY, PATH_MAX, WNOHANG,
 };
 
 const MAX_ARGV: usize = 20;
@@ -230,7 +230,9 @@ fn env_get<'a>(key: &[u8], out: &'a mut [u8; PATH_MAX]) -> Option<&'a [u8]> {
 }
 
 fn sync_env_file() {
-    let fd = open("/run/sh.env", O_WRONLY | O_CREATE | O_TRUNC);
+    let mut pbuf = [0u8; 32];
+    let path = env_file_path(&mut pbuf);
+    let fd = open(path, O_WRONLY | O_CREATE | O_TRUNC);
     if fd < 0 {
         return;
     }
@@ -247,6 +249,9 @@ fn sync_env_file() {
         }
     }
     close(fd);
+    if getuid() != 0 {
+        let _ = chmod(path, 0o600);
+    }
 }
 
 #[inline(never)]
@@ -299,20 +304,16 @@ fn init_env() {
     env_set(b"OS", b"EspressoOS");
     env_set(b"ARCH", b"xtensa-lx7");
     env_set(b"SHELL", b"/bin/sh");
-    env_set(b"PATH", b"/bin");
+    env_set(b"PATH", b"/bin:/sbin");
     env_set(b"HOME", b"/root");
     env_set(b"USER", b"root");
+    env_set(b"LOGNAME", b"root");
     env_set(b"TERM", b"xterm-256color");
 
-    unsafe {
-        if USER_LEN > 0 {
-            let u = &(&*core::ptr::addr_of!(USER_BUF))[..USER_LEN];
-            env_set(b"USER", u);
-        }
-    }
-
+    let mut pbuf = [0u8; 32];
+    let env_path = env_file_path(&mut pbuf);
     let mut ebuf = [0u8; 512];
-    let fd = open("/run/sh.env", O_RDONLY);
+    let fd = open(env_path, O_RDONLY);
     if fd >= 0 {
         let n = read(fd as i32, &mut ebuf);
         close(fd as i32);
@@ -329,6 +330,26 @@ fn init_env() {
             }
         }
     }
+
+    // Apply `--user <name>` AFTER loading the environment file so login identity
+    // (USER, LOGNAME, HOME) is never clobbered by another session's persisted state.
+    unsafe {
+        if USER_LEN > 0 {
+            let u = &(&*core::ptr::addr_of!(USER_BUF))[..USER_LEN];
+            env_set(b"USER", u);
+            env_set(b"LOGNAME", u);
+            if getuid() == 0 || u == b"root" {
+                env_set(b"HOME", b"/root");
+            } else {
+                let mut hbuf = [0u8; VAL_MAX];
+                let pfx = b"/home/";
+                let n1 = bcopy(&mut hbuf, 0, pfx);
+                let n2 = bcopy(&mut hbuf, n1, u);
+                env_set(b"HOME", sub(&hbuf, 0, n1 + n2));
+            }
+        }
+    }
+
     sync_env_file();
 }
 
@@ -425,16 +446,12 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     init_env();
 
     if let Some(cmdline) = cmd_string {
-        let mut buf = [0u8; LINE + 1];
         let bytes = cmdline.as_bytes();
-        if bytes.len() > LINE {
+        if bytes.len() > SCRIPT_MAX {
             putln(b"sh: -c command too long");
             return 1;
         }
-        let n = bcopy(&mut buf[..LINE], 0, bytes);
-        let (s, e) = trim(&buf, 0, n);
-        let _ = run_line(&mut buf, s, e);
-        return get_status();
+        return run_script_bytes(bytes);
     }
 
     if let Some(path) = script_path {
@@ -480,7 +497,11 @@ fn run_script(path: &str) -> i32 {
         end += n as usize;
     }
     close(fd as i32);
+    run_script_bytes(sub(file, 0, end))
+}
 
+fn run_script_bytes(file: &[u8]) -> i32 {
+    let end = file.len();
     let mut buf = [0u8; LINE + 1];
     let mut blen = 0usize;
     let mut depth = 0usize;

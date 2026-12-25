@@ -864,7 +864,7 @@ pub fn umount_user(target: &str) -> KResult<()> {
 
 /// Snapshot of `(fd, target_description)` for `/proc/<pid>/fd`.
 pub fn list_process_fds(pid: Pid) -> Vec<(Fd, String)> {
-    let entries: Vec<(Fd, InodeKind, u64, bool)> = {
+    let entries: Vec<(Fd, InodeKind, u64, bool, Option<String>)> = {
         let tables = PROCESS_FD_TABLES.lock();
         let table = match tables.get(&pid) {
             Some(t) => t,
@@ -876,15 +876,18 @@ pub fn list_process_fds(pid: Pid) -> Vec<(Fd, String)> {
                 let k = open.inode.kind();
                 let ino = open.inode.meta().ino;
                 let is_sock = open.inode.as_socket().is_some();
-                raw.push((idx as Fd, k, ino, is_sock));
+                let target = open.inode.fd_target();
+                raw.push((idx as Fd, k, ino, is_sock, target));
             }
         }
         raw
     };
 
     let mut out = Vec::with_capacity(entries.len());
-    for (fd, kind, ino, is_sock) in entries {
-        let desc = if is_sock {
+    for (fd, kind, ino, is_sock, custom_target) in entries {
+        let desc = if let Some(t) = custom_target {
+            t
+        } else if is_sock {
             alloc::format!("socket:[{}]", ino)
         } else {
             match kind {

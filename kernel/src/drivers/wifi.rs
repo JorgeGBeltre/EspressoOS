@@ -41,6 +41,7 @@ const LINK_CHECK_MS: u64 = 5_000;
 
 const SSH_RX_SIZE: usize = 4096;
 const SSH_TX_SIZE: usize = 4096;
+const SSH_CLOSE_TIMEOUT_MS: u64 = 2_000;
 
 pub const OTA_PORT: u16 = 3300;
 const OTA_RX_SIZE: usize = 8192;
@@ -265,8 +266,6 @@ impl<'s> Transport for TcpTransport<'s> {
         self.sock.send_slice(buf).map_err(|_| KError::IoError)
     }
     fn close(&mut self) {
-        // A lost final ACK must not keep the only SSH socket in CLOSING forever.
-        self.sock.set_timeout(Some(smoltcp::time::Duration::from_secs(2)));
         self.sock.close();
     }
 }
@@ -603,6 +602,7 @@ pub fn net_task(_arg: usize) {
 
     let mut ssh_conn = Connection::new(hw_rng);
     let mut ssh_active = false;
+    let mut ssh_close_deadline: Option<u64> = None;
 
     let mut have_ip = false;
     // Estado de asociación rastreado entre iteraciones: entramos aquí ya asociados
@@ -741,7 +741,7 @@ pub fn net_task(_arg: usize) {
                 let sock = sockets.get_mut::<tcp::Socket>(ssh_handle);
 
                 if !sock.is_open() {
-                    sock.set_timeout(None);
+                    ssh_close_deadline = None;
                     let _ = sock.listen(SSH_PORT);
                     if ssh_active {
                         // The socket went away without a clean SSH close. Tear the
@@ -755,16 +755,48 @@ pub fn net_task(_arg: usize) {
                     && (!sock.is_active()
                         || (sock.may_send() && !sock.may_recv() && sock.recv_queue() == 0))
                 {
-                    TcpTransport { sock }.close();
+                    sock.close();
+                    ssh_close_deadline = sock
+                        .is_open()
+                        .then(|| uptime_ms().saturating_add(SSH_CLOSE_TIMEOUT_MS));
                     ssh_conn.shutdown();
                     ssh_active = false;
                 }
-                // is_active() also covers TCP teardown. Start SSH only on a new connection.
-                if !ssh_active
-                    && matches!(sock.state(), tcp::State::SynReceived | tcp::State::Established)
-                {
-                    ssh_conn = Connection::new(HwRng::new(rng));
-                    ssh_active = true;
+                // is_active() also covers TCP teardown. Start SSH only on a new connection,
+                // close orphaned half-closed probes, and bound lingering FIN/CLOSING states.
+                if !ssh_active {
+                    match sock.state() {
+                        tcp::State::SynReceived | tcp::State::Established => {
+                            ssh_close_deadline = None;
+                            ssh_conn = Connection::new(HwRng::new(rng));
+                            ssh_active = true;
+                        }
+                        tcp::State::CloseWait => {
+                            sock.close();
+                            ssh_close_deadline = sock
+                                .is_open()
+                                .then(|| uptime_ms().saturating_add(SSH_CLOSE_TIMEOUT_MS));
+                        }
+                        tcp::State::FinWait1
+                        | tcp::State::FinWait2
+                        | tcp::State::Closing
+                        | tcp::State::LastAck => {
+                            let now = uptime_ms();
+                            match ssh_close_deadline {
+                                Some(deadline) if now >= deadline => {
+                                    sock.abort();
+                                    ssh_close_deadline = None;
+                                    let _ = sock.listen(SSH_PORT);
+                                }
+                                None => {
+                                    ssh_close_deadline =
+                                        Some(now.saturating_add(SSH_CLOSE_TIMEOUT_MS));
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 if ssh_active {
                     let mut transport = TcpTransport { sock };
@@ -773,6 +805,10 @@ pub fn net_task(_arg: usize) {
                             if ssh_conn.is_closed() {
                                 ssh_conn.shutdown();
                                 transport.close();
+                                ssh_close_deadline = transport
+                                    .sock
+                                    .is_open()
+                                    .then(|| uptime_ms().saturating_add(SSH_CLOSE_TIMEOUT_MS));
                                 ssh_active = false;
                             }
                         }
@@ -785,6 +821,10 @@ pub fn net_task(_arg: usize) {
                                 );
                                 ssh_conn.shutdown();
                                 transport.close();
+                                ssh_close_deadline = transport
+                                    .sock
+                                    .is_open()
+                                    .then(|| uptime_ms().saturating_add(SSH_CLOSE_TIMEOUT_MS));
                                 ssh_active = false;
                             }
                         }

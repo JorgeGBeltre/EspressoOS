@@ -40,6 +40,8 @@ impl SessionShell {
         // accounts).
         let account = crate::drivers::passwd::resolve_login_identity(user)
             .ok_or(KError::PermissionDenied)?;
+        let (supp_groups, ngroups) =
+            crate::drivers::passwd::lookup_user_groups(&account.user, account.gid);
 
         let chan = session::create(
             ChannelKind::Ssh {
@@ -48,6 +50,7 @@ impl SessionShell {
             },
             Some(String::from(user)),
         );
+        chan.set_owner_uid(account.uid);
         chan.interactive_shell
             .store(interactive, core::sync::atomic::Ordering::Release);
         chan.set_pty(has_pty);
@@ -76,6 +79,7 @@ impl SessionShell {
             (account.uid, account.gid),
         );
         scheduler::process::set_process_session(pid, chan.id);
+        scheduler::process::set_process_groups(pid, &supp_groups[..ngroups as usize]);
 
         if let Err(e) = vfs::seed_fd_table(pid, SessionConsole::new(chan.clone())) {
             scheduler::process::reap(pid);

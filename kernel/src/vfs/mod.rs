@@ -175,14 +175,14 @@ fn table_of(tables: &mut BTreeMap<Pid, FdTable>, pid: Pid) -> KResult<&mut FdTab
 }
 
 fn check_dir_write_perm(parent: &Arc<dyn Inode>) -> KResult<()> {
-    let (uid, gid) = crate::scheduler::process::caller_creds();
+    let (uid, _) = crate::scheduler::process::caller_creds();
     if uid == 0 {
         return Ok(());
     }
     let meta = parent.meta();
     let shift = if uid == meta.uid {
         6
-    } else if gid == meta.gid {
+    } else if crate::scheduler::process::caller_in_group(meta.gid) {
         3
     } else {
         0
@@ -219,14 +219,14 @@ fn create_path(path: &str, kind: InodeKind) -> KResult<Arc<dyn Inode>> {
 }
 
 fn check_open_perms(inode: &Arc<dyn Inode>, flags: OpenFlags) -> KResult<()> {
-    let (uid, gid) = crate::scheduler::process::caller_creds();
+    let (uid, _) = crate::scheduler::process::caller_creds();
     if uid == 0 {
         return Ok(());
     }
     let meta = inode.meta();
     let shift = if uid == meta.uid {
         6
-    } else if gid == meta.gid {
+    } else if crate::scheduler::process::caller_in_group(meta.gid) {
         3
     } else {
         0
@@ -241,7 +241,51 @@ fn check_open_perms(inode: &Arc<dyn Inode>, flags: OpenFlags) -> KResult<()> {
     Ok(())
 }
 
+fn resolve_magic_fd_inode(path: &str) -> Option<Arc<dyn Inode>> {
+    let norm = mount::normalize(path).ok()?;
+    let caller_pid = crate::scheduler::process::get_current_pid().unwrap_or(0);
+    let (target_pid, target_fd) = match norm.as_str() {
+        "/dev/stdin" => (caller_pid, 0),
+        "/dev/stdout" => (caller_pid, 1),
+        "/dev/stderr" => (caller_pid, 2),
+        _ => {
+            if let Some(rest) = norm.strip_prefix("/dev/fd/").or_else(|| norm.strip_prefix("/proc/self/fd/")) {
+                let fd: Fd = rest.parse().ok()?;
+                (caller_pid, fd)
+            } else if let Some(rest) = norm.strip_prefix("/proc/") {
+                let (pid_s, fd_s) = rest.split_once("/fd/")?;
+                let pid: Pid = pid_s.parse().ok()?;
+                let (caller_uid, _) = crate::scheduler::process::caller_creds();
+                if caller_uid != 0 && pid != caller_pid {
+                    return None;
+                }
+                let fd: Fd = fd_s.parse().ok()?;
+                (pid, fd)
+            } else {
+                return None;
+            }
+        }
+    };
+    if target_fd < 0 {
+        return None;
+    }
+    let tables = PROCESS_FD_TABLES.lock();
+    tables
+        .get(&target_pid)
+        .and_then(|t| t.entries.get(target_fd as usize))
+        .and_then(|slot| slot.as_ref())
+        .map(|f| f.inode.clone())
+}
+
 pub fn open(path: &str, flags: OpenFlags) -> KResult<Fd> {
+    if let Some(magic_inode) = resolve_magic_fd_inode(path) {
+        let open = OpenFile::new(magic_inode, flags)?;
+        let pid = crate::scheduler::process::get_current_pid().unwrap_or(0);
+        let mut tables = PROCESS_FD_TABLES.lock();
+        let table = table_of(&mut tables, pid)?;
+        return table.insert(open);
+    }
+
     if flags.contains(OpenFlags::CREATE) && flags.contains(OpenFlags::EXCL) {
         if mount::resolve_nofollow(path).is_ok() {
             return Err(KError::AlreadyExists);
@@ -656,6 +700,9 @@ pub fn clone_fd_table(parent_pid: Pid, child_pid: Pid) {
 }
 
 pub fn stat(path: &str) -> KResult<StatMeta> {
+    if let Some(magic_inode) = resolve_magic_fd_inode(path) {
+        return Ok(magic_inode.meta());
+    }
     let inode = mount::resolve(path)?;
     Ok(inode.meta())
 }
@@ -710,7 +757,11 @@ pub fn chown(path: &str, uid: Option<u16>, gid: Option<u16>) -> KResult<()> {
             return Err(KError::PermissionDenied);
         }
         if let Some(new_gid) = gid {
-            if caller_uid != meta.uid || (new_gid != caller_gid && new_gid != meta.gid) {
+            if caller_uid != meta.uid
+                || (new_gid != caller_gid
+                    && new_gid != meta.gid
+                    && !crate::scheduler::process::caller_in_group(new_gid))
+            {
                 return Err(KError::PermissionDenied);
             }
         }

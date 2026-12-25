@@ -2,8 +2,9 @@
 #![no_main]
 
 use libc::{
-    arg, close, kill, kill_pgid, open, read, readdir, rename, setpgid, sleep_ms, spawn, stat,
-    unlink, write, StatBuf, O_APPEND, O_CREATE, O_RDONLY, O_TRUNC, O_WRONLY,
+    arg, close, getuid, kill, kill_pgid, lstat, open, read, readdir, readlink, rename, setpgid,
+    sleep_ms, spawn, stat, symlink, unlink, write, StatBuf, O_APPEND, O_CREATE, O_RDONLY, O_TRUNC,
+    O_WRONLY,
 };
 
 struct KernelUnit {
@@ -54,7 +55,7 @@ fn ascii_str(b: &[u8]) -> &str {
 }
 
 fn strip_svc(s: &str) -> &str {
-    let t = s.trim();
+    let t = s.trim_ascii();
     t.strip_suffix(".service").unwrap_or(t)
 }
 
@@ -76,6 +77,60 @@ fn build_path<'a>(pfx: &[u8], mid: &str, sfx: &[u8], buf: &'a mut [u8; 64]) -> &
 fn supervisor_online() -> bool {
     let mut st = StatBuf::zeroed();
     stat("/run/systemd/units.state", &mut st) == 0
+}
+
+fn is_unit_masked(unit: &str) -> bool {
+    let mut pbuf = [0u8; 64];
+    let upath = build_path(b"/etc/services.d/", unit, b".service", &mut pbuf);
+    let mut lbuf = [0u8; 32];
+    let ln = readlink(upath, &mut lbuf);
+    ln > 0 && &lbuf[..ln as usize] == b"/dev/null"
+}
+
+fn set_masked(raw_unit: &str, mask: bool) -> i32 {
+    if getuid() != 0 {
+        putln("systemctl: Permission denied (root required)");
+        return 1;
+    }
+    let unit = strip_svc(raw_unit);
+    let mut pbuf = [0u8; 64];
+    let upath = build_path(b"/etc/services.d/", unit, b".service", &mut pbuf);
+    let mut bbuf = [0u8; 64];
+    let bpath = build_path(b"/etc/services.d/.", unit, b".service.orig", &mut bbuf);
+
+    if mask {
+        if is_unit_masked(unit) {
+            return 0;
+        }
+        let mut st = StatBuf::zeroed();
+        if lstat(upath, &mut st) == 0 {
+            let _ = unlink(bpath);
+            let _ = rename(upath, bpath);
+        }
+        let _ = send_ctl("stop", unit);
+        if symlink("/dev/null", upath) < 0 {
+            putln("systemctl: failed to mask unit");
+            return 1;
+        }
+        let _ = send_ctl("reload", "");
+        puts("Created symlink ");
+        puts(upath);
+        putln(" -> /dev/null.");
+        0
+    } else {
+        if !is_unit_masked(unit) {
+            return 0;
+        }
+        let _ = unlink(upath);
+        let mut st = StatBuf::zeroed();
+        if lstat(bpath, &mut st) == 0 {
+            let _ = rename(bpath, upath);
+        }
+        let _ = send_ctl("reload", "");
+        puts("Removed ");
+        putln(upath);
+        0
+    }
 }
 
 fn send_ctl(cmd: &str, unit: &str) -> bool {
@@ -136,7 +191,7 @@ fn fallback_direct_action(action: &str, unit: &str) -> i32 {
         let mut rbuf = [0u8; 16];
         let ptxt = read_file(pid_path, &mut rbuf);
         let mut pid_val = 0u32;
-        for &b in ptxt.trim().as_bytes() {
+        for &b in ptxt.trim_ascii().as_bytes() {
             if b >= b'0' && b <= b'9' {
                 pid_val = pid_val * 10 + (b - b'0') as u32;
             }
@@ -153,8 +208,8 @@ fn fallback_direct_action(action: &str, unit: &str) -> i32 {
 
     let mut exec_line = "";
     for line in text.lines() {
-        if let Some(rest) = line.trim().strip_prefix("ExecStart=") {
-            exec_line = rest.trim();
+        if let Some(rest) = line.trim_ascii().strip_prefix("ExecStart=") {
+            exec_line = rest.trim_ascii();
             break;
         }
     }
@@ -301,15 +356,20 @@ fn list_unit_files() -> i32 {
         }
         let fname = ascii_str(&dbuf[pos..pos + nl]);
         if let Some(uname) = fname.strip_suffix(".service") {
-            let mut enabled = false;
-            for l in conf.lines() {
-                if !l.trim().starts_with('#') && strip_svc(l) == uname {
-                    enabled = true;
-                    break;
+            let state = if is_unit_masked(uname) {
+                "masked"
+            } else {
+                let mut enabled = false;
+                for l in conf.lines() {
+                    if !l.trim_ascii().starts_with('#') && strip_svc(l) == uname {
+                        enabled = true;
+                        break;
+                    }
                 }
-            }
+                if enabled { "enabled" } else { "disabled" }
+            };
             print_col(fname, 25);
-            putln(if enabled { "enabled" } else { "disabled" });
+            putln(state);
         }
         pos += nl;
     }
@@ -341,6 +401,14 @@ fn show_unit_log(unit: &str) {
 
 fn show_status(raw_unit: &str) -> i32 {
     let unit = strip_svc(raw_unit);
+    if is_unit_masked(unit) {
+        puts("* ");
+        puts(unit);
+        putln(".service");
+        putln("     Loaded: masked (Reason: Unit is masked to /dev/null)");
+        putln("     Active: inactive (dead)");
+        return 3;
+    }
     for ku in KERNEL_UNITS {
         if ku.name == unit {
             puts("* ");
@@ -424,7 +492,7 @@ fn set_enabled(raw_unit: &str, enable: bool) -> i32 {
     }
     let mut found = false;
     for line in conf.lines() {
-        let t = line.trim();
+        let t = line.trim_ascii();
         if t.is_empty() {
             continue;
         }
@@ -458,7 +526,7 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
 
     let cmd = unsafe { arg(argv, 1) };
     if cmd == "-h" || cmd == "--help" {
-        putln("Usage: systemctl [list-units | list-unit-files | status <u> | start <u> | stop <u> | restart <u> | enable <u> | disable <u> | is-active <u> | is-enabled <u> | daemon-reload | journal [-u <u>]]");
+        putln("Usage: systemctl [list-units | list-unit-files | status <u> | start <u> | stop <u> | restart <u> | enable <u> | disable <u> | mask <u> | unmask <u> | is-active <u> | is-enabled <u> | daemon-reload | journal [-u <u>]]");
         return 0;
     }
 
@@ -480,6 +548,14 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
                 return 1;
             }
             let unit = strip_svc(unsafe { arg(argv, 2) });
+            if (cmd == "start" || cmd == "restart") && is_unit_masked(unit) {
+                puts("Failed to ");
+                puts(cmd);
+                puts(" ");
+                puts(unit);
+                putln(".service: Unit is masked.");
+                return 1;
+            }
             if send_ctl(cmd, unit) { 0 } else { fallback_direct_action(cmd, unit) }
         }
         "enable" | "disable" => {
@@ -488,6 +564,13 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
                 return 1;
             }
             set_enabled(unsafe { arg(argv, 2) }, cmd == "enable")
+        }
+        "mask" | "unmask" => {
+            if argc < 3 {
+                putln("usage: systemctl mask|unmask <unit>");
+                return 1;
+            }
+            set_masked(unsafe { arg(argv, 2) }, cmd == "mask")
         }
         "is-active" => {
             if argc < 3 {
@@ -513,9 +596,13 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
                 return 1;
             }
             let unit = strip_svc(unsafe { arg(argv, 2) });
+            if is_unit_masked(unit) {
+                putln("masked");
+                return 1;
+            }
             let mut cbuf = [0u8; 512];
             for l in read_file("/etc/services.conf", &mut cbuf).lines() {
-                if !l.trim().starts_with('#') && strip_svc(l) == unit {
+                if !l.trim_ascii().starts_with('#') && strip_svc(l) == unit {
                     putln("enabled");
                     return 0;
                 }

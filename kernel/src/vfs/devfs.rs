@@ -56,6 +56,77 @@ struct DevRoot {
     table: DevTable,
 }
 
+const DEV_SYMLINKS: &[(&str, &str)] = &[
+    ("fd", "/proc/self/fd"),
+    ("stdin", "/proc/self/fd/0"),
+    ("stdout", "/proc/self/fd/1"),
+    ("stderr", "/proc/self/fd/2"),
+];
+
+struct DevSymlink {
+    target: &'static str,
+}
+
+impl Inode for DevSymlink {
+    fn kind(&self) -> InodeKind {
+        InodeKind::Symlink
+    }
+
+    fn size(&self) -> u64 {
+        self.target.len() as u64
+    }
+
+    fn readlink(&self) -> KResult<String> {
+        Ok(String::from(self.target))
+    }
+
+    fn read_at(&self, _off: u64, _buf: &mut [u8]) -> KResult<usize> {
+        Err(KError::InvalidArgument)
+    }
+
+    fn write_at(&self, _off: u64, _buf: &[u8]) -> KResult<usize> {
+        Err(KError::NotSupported)
+    }
+}
+
+struct DevPtsDir;
+
+impl Inode for DevPtsDir {
+    fn kind(&self) -> InodeKind {
+        InodeKind::Dir
+    }
+
+    fn size(&self) -> u64 {
+        0
+    }
+
+    fn read_at(&self, _off: u64, _buf: &mut [u8]) -> KResult<usize> {
+        Err(KError::IsADirectory)
+    }
+
+    fn write_at(&self, _off: u64, _buf: &[u8]) -> KResult<usize> {
+        Err(KError::IsADirectory)
+    }
+
+    fn readdir(&self, index: usize) -> KResult<Option<DirEntry>> {
+        let units = crate::session::list_pts_units();
+        match units.get(index) {
+            Some(&unit) => Ok(Some(DirEntry {
+                name: alloc::format!("{}", unit),
+                kind: InodeKind::Device,
+                ino: 500 + unit as u64,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    fn lookup(&self, name: &str) -> KResult<Arc<dyn Inode>> {
+        let unit: u32 = name.parse().map_err(|_| KError::NotFound)?;
+        let chan = crate::session::get_pts_channel(unit).ok_or(KError::NotFound)?;
+        Ok(crate::session::SessionConsole::new(chan))
+    }
+}
+
 impl Inode for DevRoot {
     fn kind(&self) -> InodeKind {
         InodeKind::Dir
@@ -75,17 +146,41 @@ impl Inode for DevRoot {
 
     fn readdir(&self, index: usize) -> KResult<Option<DirEntry>> {
         let table = self.table.lock();
-        match table.get(index) {
-            Some((name, _)) => Ok(Some(DirEntry {
+        if let Some((name, _)) = table.get(index) {
+            return Ok(Some(DirEntry {
                 name: name.clone(),
                 kind: InodeKind::Device,
                 ino: (index as u64).saturating_add(1),
-            })),
-            None => Ok(None),
+            }));
         }
+        let extra = index - table.len();
+        drop(table);
+        if extra == 0 {
+            return Ok(Some(DirEntry {
+                name: String::from("pts"),
+                kind: InodeKind::Dir,
+                ino: 200,
+            }));
+        }
+        if let Some((sname, _)) = DEV_SYMLINKS.get(extra - 1) {
+            return Ok(Some(DirEntry {
+                name: String::from(*sname),
+                kind: InodeKind::Symlink,
+                ino: (200 + extra) as u64,
+            }));
+        }
+        Ok(None)
     }
 
     fn lookup(&self, name: &str) -> KResult<Arc<dyn Inode>> {
+        if name == "pts" {
+            return Ok(Arc::new(DevPtsDir));
+        }
+        for &(sname, target) in DEV_SYMLINKS {
+            if sname == name {
+                return Ok(Arc::new(DevSymlink { target }));
+            }
+        }
         let table = self.table.lock();
         for (n, dev) in table.iter() {
             if n == name {

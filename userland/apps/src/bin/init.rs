@@ -2,9 +2,9 @@
 #![no_main]
 
 use libc::{
-    close, dup2, kill, kill_pgid, mkdir, open, println, read, readdir, setpgid, sleep_ms, spawn,
-    unlink, uptime_ms, waitpid, write, yield_now, O_APPEND, O_CREATE, O_RDONLY, O_TRUNC, O_WRONLY,
-    WNOHANG,
+    close, dup2, kill, kill_pgid, mkdir, open, println, read, readdir, readlink, setpgid,
+    sleep_ms, spawn, unlink, uptime_ms, waitpid, write, yield_now, O_APPEND, O_CREATE, O_RDONLY,
+    O_TRUNC, O_WRONLY, WNOHANG,
 };
 
 const MAX_UNITS: usize = 12;
@@ -264,7 +264,114 @@ fn load_units() {
     }
 }
 
+fn apply_unit_kv(u: &mut Unit, text: &str) {
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with('[') {
+            continue;
+        }
+        if let Some(eq) = t.find('=') {
+            let key = t[..eq].trim();
+            let val = t[eq + 1..].trim();
+            if key == "Description" {
+                let c = val.len().min(48);
+                u.desc[..c].copy_from_slice(&val.as_bytes()[..c]);
+                u.dlen = c as u8;
+            } else if key == "ExecStart" {
+                let c = val.len().min(64);
+                u.exec[..c].copy_from_slice(&val.as_bytes()[..c]);
+                u.elen = c as u8;
+            } else if key == "Type" {
+                u.utype = if val == "oneshot" { TYPE_ONESHOT } else { TYPE_SIMPLE };
+            } else if key == "Restart" {
+                u.restart = match val {
+                    "always" => RESTART_ALWAYS,
+                    "on-failure" => RESTART_ON_FAILURE,
+                    _ => RESTART_NO,
+                };
+            } else if key == "RestartSec" {
+                if let Some(sec) = parse_u32(val) {
+                    u.restart_ms = sec.saturating_mul(1000).max(200);
+                }
+            } else if key == "After" || key == "Requires" {
+                add_dep(u, val);
+            }
+        }
+    }
+}
+
+fn load_dropins(u: &mut Unit, uname: &str) {
+    let mut ddir_buf = [0u8; 64];
+    let pfx = b"/etc/services.d/";
+    let sfx = b".service.d";
+    let ub = uname.as_bytes();
+    if pfx.len() + ub.len() + sfx.len() >= ddir_buf.len() {
+        return;
+    }
+    let mut k = 0;
+    ddir_buf[..pfx.len()].copy_from_slice(pfx);
+    k += pfx.len();
+    ddir_buf[k..k + ub.len()].copy_from_slice(ub);
+    k += ub.len();
+    ddir_buf[k..k + sfx.len()].copy_from_slice(sfx);
+    k += sfx.len();
+    let ddir = match core::str::from_utf8(&ddir_buf[..k]) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let mut ebuf = [0u8; 384];
+    let n = readdir(ddir, &mut ebuf);
+    if n <= 0 {
+        return;
+    }
+    let limit = n as usize;
+    let mut pos = 0usize;
+    while pos + 11 <= limit {
+        let nlen = u16::from_le_bytes([ebuf[pos + 9], ebuf[pos + 10]]) as usize;
+        pos += 11;
+        if pos + nlen > limit {
+            break;
+        }
+        if let Ok(cf) = core::str::from_utf8(&ebuf[pos..pos + nlen]) {
+            if cf.ends_with(".conf") {
+                let cb = cf.as_bytes();
+                let mut fpath = [0u8; 96];
+                if k + 1 + cb.len() < fpath.len() {
+                    fpath[..k].copy_from_slice(&ddir_buf[..k]);
+                    fpath[k] = b'/';
+                    fpath[k + 1..k + 1 + cb.len()].copy_from_slice(cb);
+                    if let Ok(p) = core::str::from_utf8(&fpath[..k + 1 + cb.len()]) {
+                        let fd = open(p, O_RDONLY);
+                        if fd >= 0 {
+                            let mut cbuf = [0u8; 384];
+                            let cn = read(fd as i32, &mut cbuf);
+                            close(fd as i32);
+                            if cn > 0 {
+                                if let Ok(ctxt) = core::str::from_utf8(&cbuf[..cn as usize]) {
+                                    apply_unit_kv(u, ctxt);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos += nlen;
+    }
+}
+
 fn parse_unit_file(units: &mut [Unit; MAX_UNITS], uname: &str, full_path: &str, conf_text: &str) {
+    let mut lbuf = [0u8; 32];
+    let ln = readlink(full_path, &mut lbuf);
+    if ln > 0 && &lbuf[..ln as usize] == b"/dev/null" {
+        if let Some(idx) = find_unit_idx(units, uname) {
+            stop_unit(units, idx);
+            units[idx].enabled = false;
+            units[idx].elen = 0;
+        }
+        return;
+    }
+
     let fd = open(full_path, O_RDONLY);
     if fd < 0 {
         return;
@@ -307,39 +414,8 @@ fn parse_unit_file(units: &mut [Unit; MAX_UNITS], uname: &str, full_path: &str, 
     u.name[..un_c].copy_from_slice(&uname.as_bytes()[..un_c]);
     u.nlen = un_c as u8;
 
-    for line in text.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') || t.starts_with('[') {
-            continue;
-        }
-        if let Some(eq) = t.find('=') {
-            let key = t[..eq].trim();
-            let val = t[eq + 1..].trim();
-            if key == "Description" {
-                let c = val.len().min(48);
-                u.desc[..c].copy_from_slice(&val.as_bytes()[..c]);
-                u.dlen = c as u8;
-            } else if key == "ExecStart" {
-                let c = val.len().min(64);
-                u.exec[..c].copy_from_slice(&val.as_bytes()[..c]);
-                u.elen = c as u8;
-            } else if key == "Type" {
-                u.utype = if val == "oneshot" { TYPE_ONESHOT } else { TYPE_SIMPLE };
-            } else if key == "Restart" {
-                u.restart = match val {
-                    "always" => RESTART_ALWAYS,
-                    "on-failure" => RESTART_ON_FAILURE,
-                    _ => RESTART_NO,
-                };
-            } else if key == "RestartSec" {
-                if let Some(sec) = parse_u32(val) {
-                    u.restart_ms = sec.saturating_mul(1000).max(200);
-                }
-            } else if key == "After" || key == "Requires" {
-                add_dep(&mut u, val);
-            }
-        }
-    }
+    apply_unit_kv(&mut u, text);
+    load_dropins(&mut u, uname);
 
     for cline in conf_text.lines() {
         let ct = strip_service_suffix(cline.trim());

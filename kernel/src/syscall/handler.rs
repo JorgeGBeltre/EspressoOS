@@ -857,6 +857,7 @@ fn sys_socket(args: &[usize]) -> isize {
         local_port: crate::arch::xtensa::sync::Mutex::new(None),
         recv_timeout_ms: core::sync::atomic::AtomicU32::new(0),
         non_blocking: core::sync::atomic::AtomicBool::new(false),
+        last_peer_ipv4: core::sync::atomic::AtomicU32::new(0),
     });
 
     let open_file = match crate::vfs::OpenFile::new(socket_inode, crate::vfs::OpenFlags::RDWR) {
@@ -1255,7 +1256,16 @@ fn sys_getuid(_args: &[usize]) -> isize {
 fn sys_setuid(args: &[usize]) -> isize {
     let uid = (arg(args, 0) & 0xFFFF) as u16;
     let gid = (arg(args, 1) & 0xFFFF) as u16;
-    ret_unit(crate::scheduler::process::set_caller_creds(uid, gid))
+    match crate::scheduler::process::set_caller_creds(uid, gid) {
+        Ok(()) => {
+            if let Some(pid) = crate::scheduler::process::get_current_pid() {
+                let (groups, ngroups) = crate::drivers::passwd::lookup_uid_groups(uid, gid);
+                crate::scheduler::process::set_process_groups(pid, &groups[..ngroups as usize]);
+            }
+            0
+        }
+        Err(e) => e.as_errno(),
+    }
 }
 
 fn sys_priority(args: &[usize]) -> isize {
@@ -1270,6 +1280,16 @@ fn sys_priority(args: &[usize]) -> isize {
     } else if op == 1 {
         let req_nice = (arg(args, 2) as isize).clamp(-20, 19) as i8;
         ret_unit(crate::scheduler::process::set_process_nice(target_pid, req_nice))
+    } else if op == 2 {
+        match crate::scheduler::process::get_process_affinity_mask(target_pid) {
+            Ok(mask) => mask as isize,
+            Err(e) => e.as_errno(),
+        }
+    } else if op == 3 {
+        ret_unit(crate::scheduler::process::set_process_affinity_mask(
+            target_pid,
+            arg(args, 2) as u32,
+        ))
     } else {
         KError::InvalidArgument.as_errno()
     }

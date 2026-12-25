@@ -96,6 +96,8 @@ pub fn scan_diag() -> String {
 }
 
 pub static CURRENT_IP: Mutex<Option<[u8; 4]>> = Mutex::new(None);
+pub static CURRENT_GW: Mutex<Option<[u8; 4]>> = Mutex::new(None);
+static CURRENT_PREFIX_LEN: AtomicU8 = AtomicU8::new(24);
 pub static CURRENT_SSID: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn request_scan() {
@@ -120,6 +122,12 @@ pub fn request_disconnect() {
 }
 pub fn current_ip() -> Option<[u8; 4]> {
     *CURRENT_IP.lock()
+}
+pub fn current_gw() -> Option<[u8; 4]> {
+    *CURRENT_GW.lock()
+}
+pub fn current_prefix_len() -> u8 {
+    CURRENT_PREFIX_LEN.load(Ordering::Acquire)
 }
 pub fn current_ssid() -> Option<String> {
     CURRENT_SSID.lock().clone()
@@ -448,6 +456,7 @@ fn process_wifi_cmd(controller: &mut WifiController<'static>, wc: WifiCmd) -> bo
         WifiCmd::Disconnect => {
             let _ = controller.disconnect();
             *CURRENT_IP.lock() = None;
+            *CURRENT_GW.lock() = None;
             set_status(WifiStatus::Down);
             true
         }
@@ -697,9 +706,12 @@ pub fn net_task(_arg: usize) {
                         addrs.clear();
                         let _ = addrs.push(IpCidr::Ipv4(config.address));
                     });
+                    CURRENT_PREFIX_LEN.store(config.address.prefix_len(), Ordering::Release);
                     if let Some(router) = config.router {
+                        *CURRENT_GW.lock() = Some(router.octets());
                         let _ = iface.routes_mut().add_default_ipv4_route(router);
                     } else {
+                        *CURRENT_GW.lock() = None;
                         iface.routes_mut().remove_default_ipv4_route();
                     }
                     if !have_ip {
@@ -716,6 +728,7 @@ pub fn net_task(_arg: usize) {
                     iface.update_ip_addrs(|addrs| addrs.clear());
                     iface.routes_mut().remove_default_ipv4_route();
                     *CURRENT_IP.lock() = None;
+                    *CURRENT_GW.lock() = None;
                     have_ip = false;
                     if status() == WifiStatus::Connected {
                         set_status(WifiStatus::Connecting);

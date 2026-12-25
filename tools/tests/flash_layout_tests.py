@@ -18,6 +18,7 @@ the factory partition of both layouts.
 Run:  python tools/tests/flash_layout_tests.py   (or via run_all.py)
 """
 
+import glob
 import os
 import re
 import unittest
@@ -158,6 +159,53 @@ class FlashLayoutTests(unittest.TestCase):
                 min_headroom[key],
                 f"{key}: factory headroom ({limit - n} B) below safety threshold ({min_headroom[key]} B)",
             )
+
+    @unittest.skipUnless(
+        os.environ.get("ESPRESSO_USERLAND_IMG_DIR") or os.environ.get("ESPRESSO_APP_BIN"),
+        "ESPRESSO_USERLAND_IMG_DIR / ESPRESSO_APP_BIN not set",
+    )
+    def test_userland_fits_8mb_espfs_active_half(self):
+        img_dir = os.environ.get("ESPRESSO_USERLAND_IMG_DIR")
+        if not img_dir:
+            candidates = glob.glob(
+                os.path.join(
+                    ROOT,
+                    "target",
+                    "xtensa-esp32s3-none-elf",
+                    "release",
+                    "build",
+                    "espressoos-kernel-*",
+                    "out",
+                    "userland_img",
+                )
+            )
+            candidates = [c for c in candidates if os.path.isdir(c)]
+            self.assertTrue(candidates, "Could not locate built userland_img directory")
+            img_dir = max(candidates, key=os.path.getmtime)
+
+        build_rs = read("kernel/build.rs")
+        m = re.search(r"const APPS: &\[&str\] = &\[(.*?)\];", build_rs, re.S)
+        self.assertIsNotNone(m)
+        apps = re.findall(r'"([^"]+)"', m.group(1))
+        self.assertGreaterEqual(len(apps), 238)
+
+        files = [os.path.join(img_dir, name) for name in apps]
+        for p in files:
+            self.assertTrue(os.path.isfile(p), f"Missing compacted userland image: {p}")
+
+        payload_bytes = sum(os.path.getsize(p) for p in files)
+        # Account for EspFs MkFile + WriteExtent log headers (~48 B/file) + /etc & /var/log seed (~28 KB)
+        estimated_espfs_used = payload_bytes + len(files) * 48 + 28 * 1024
+        rs8 = self.rust["8mb"]
+        active_half_8mb = (((rs8["FS_SIZE"] // SECTOR) - 2) // 2) * SECTOR
+        min_free_espfs = 64 * 1024
+
+        self.assertLessEqual(
+            estimated_espfs_used + min_free_espfs,
+            active_half_8mb,
+            f"8mb EspFs active half overflow: estimated {estimated_espfs_used} B used out of "
+            f"{active_half_8mb} B (< {min_free_espfs} B free user space)",
+        )
 
 
 if __name__ == "__main__":

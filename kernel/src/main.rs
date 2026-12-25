@@ -556,15 +556,22 @@ fn install_userland() {
         println!("[kernel] userland: all binaries are up to date in EspFs");
     }
 
-    // LFS 13.1 canonical /bin symlinks ([ -> test, bash -> sh, gunzip/zcat -> gzip, lastb -> last, egrep/fgrep -> grep)
+    // LFS 13.1 canonical /bin symlinks
     for (link, target) in [
         ("/bin/[", "/bin/test"),
         ("/bin/bash", "/bin/sh"),
         ("/bin/gunzip", "/bin/gzip"),
         ("/bin/zcat", "/bin/gzip"),
+        ("/bin/unlz4", "/bin/lz4"),
+        ("/bin/lz4cat", "/bin/lz4"),
         ("/bin/lastb", "/bin/last"),
         ("/bin/egrep", "/bin/grep"),
         ("/bin/fgrep", "/bin/grep"),
+        ("/bin/dir", "/bin/ls"),
+        ("/bin/vdir", "/bin/ls"),
+        ("/bin/halt", "/bin/shutdown"),
+        ("/bin/systemd-id128", "/bin/systemd-machine-id-setup"),
+        ("/bin/dnsdomainname", "/bin/hostname"),
     ] {
         let _ = vfs::symlink(target, link);
     }
@@ -718,7 +725,7 @@ fn init_etc_files() {
         ) {
             let _ = vfs::write(
                 fd,
-                b"root:x:0:\ndaemon:x:1:\nbin:x:2:\nsys:x:3:\nadm:x:4:\nwheel:x:10:root,youareme\nusers:x:100:youareme\n",
+                b"root:x:0:\ndaemon:x:1:\nbin:x:2:\nsys:x:3:\nadm:x:4:\ntty:x:5:\nwheel:x:10:root,youareme\nusers:x:100:youareme\n",
             );
             let _ = vfs::close(fd);
         }
@@ -777,6 +784,31 @@ fn init_etc_files() {
         "/etc/lfs-release",
         b"13.1-systemd\n",
     );
+    if vfs::mount::resolve("/etc/machine-id").is_err() {
+        use rand_core::RngCore;
+        let rng = esp_hal::rng::Rng::new(unsafe { esp_hal::peripherals::RNG::steal() });
+        let mut raw = [0u8; 16];
+        drivers::ssh::crypto_rng::HwRng::new(rng).fill_bytes(&mut raw);
+        // RFC 4122 v4 variant bits for canonical 128-bit machine-id entropy
+        raw[6] = (raw[6] & 0x0f) | 0x40;
+        raw[8] = (raw[8] & 0x3f) | 0x80;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut line = [0u8; 33];
+        for (i, &b) in raw.iter().enumerate() {
+            line[i * 2] = HEX[(b >> 4) as usize];
+            line[i * 2 + 1] = HEX[(b & 0xf) as usize];
+        }
+        line[32] = b'\n';
+        if let Ok(fd) = vfs::open(
+            "/etc/machine-id",
+            vfs::OpenFlags(
+                vfs::OpenFlags::CREATE.0 | vfs::OpenFlags::WRONLY.0 | vfs::OpenFlags::TRUNC.0,
+            ),
+        ) {
+            let _ = vfs::write(fd, &line);
+            let _ = vfs::close(fd);
+        }
+    }
     seed_if_missing(
         "/etc/lsb-release",
         b"DISTRIB_ID=\"EspressoOS\"\nDISTRIB_RELEASE=\"0.2.0-dev\"\nDISTRIB_CODENAME=\"lfs-13.1-systemd\"\nDISTRIB_DESCRIPTION=\"EspressoOS (LFS 13.1-systemd inspired)\"\n",

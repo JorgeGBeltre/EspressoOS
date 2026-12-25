@@ -547,6 +547,51 @@ pub fn umask(mask: u16) -> u16 {
     (unsafe { syscall(49, mask as usize, 0, 0, 0, 0, 0) } & 0o0777) as u16
 }
 
+fn format_env_path<'a>(buf: &'a mut [u8; 32], suffix: &[u8]) -> &'a str {
+    let uid = getuid();
+    if uid == 0 {
+        return if suffix.is_empty() {
+            "/run/sh.env"
+        } else {
+            "/run/sh.env.tmp"
+        };
+    }
+    let pfx = b"/tmp/.sh_env_";
+    buf[..pfx.len()].copy_from_slice(pfx);
+    let mut n = uid as usize;
+    let mut digits = [0u8; 6];
+    let mut dlen = 0usize;
+    if n == 0 {
+        digits[0] = b'0';
+        dlen = 1;
+    } else {
+        while n > 0 {
+            digits[dlen] = b'0' + (n % 10) as u8;
+            n /= 10;
+            dlen += 1;
+        }
+    }
+    let mut pos = pfx.len();
+    for i in 0..dlen {
+        buf[pos] = digits[dlen - 1 - i];
+        pos += 1;
+    }
+    let sl = suffix.len().min(buf.len() - pos);
+    buf[pos..pos + sl].copy_from_slice(&suffix[..sl]);
+    pos += sl;
+    unsafe { core::str::from_utf8_unchecked(&buf[..pos]) }
+}
+
+/// Per-UID isolated shell environment file (`/run/sh.env` for root, `/tmp/.sh_env_<uid>` for non-root).
+pub fn env_file_path(buf: &mut [u8; 32]) -> &str {
+    format_env_path(buf, b"")
+}
+
+/// Atomic staging path paired with [`env_file_path`].
+pub fn env_tmp_path(buf: &mut [u8; 32]) -> &str {
+    format_env_path(buf, b".tmp")
+}
+
 #[repr(C)]
 struct PasswdReq {
     user_ptr: usize,

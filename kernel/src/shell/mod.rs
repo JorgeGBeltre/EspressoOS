@@ -15,17 +15,30 @@ const MAX_LINE: usize = 256;
 pub(crate) const MAX_LINE_LEN: usize = MAX_LINE;
 
 /// Runs a userland program (e.g. "sh") with an optional user context (`--user <username>`
-/// when launching the standard shell). Returns `Ok(wait_status)` if the child process ran,
-/// or `Err(126 | 127)` if loading/spawning failed before execution.
-pub fn try_run_userland(program: &str, user: Option<&str>) -> Result<i32, i32> {
+/// when launching the standard shell) and optional `-c <cmd>` batch string. Returns
+/// `Ok(wait_status)` if the child process ran, or `Err(126 | 127)` if spawning failed.
+pub fn try_run_userland_exec(
+    program: &str,
+    user: Option<&str>,
+    exec_cmd: Option<&str>,
+) -> Result<i32, i32> {
     let accepts_user_flag = program == "sh"
         || program.ends_with("/sh")
         || program == "bash"
         || program.ends_with("/bash");
-    match user {
-        Some(u) if accepts_user_flag => commands::try_run_program(program, &["--user", u]),
-        _ => commands::try_run_program(program, &[]),
+    match (user.filter(|_| accepts_user_flag), exec_cmd) {
+        (Some(u), Some(cmd)) => commands::try_run_program(program, &["--user", u, "-c", cmd]),
+        (None, Some(cmd)) => commands::try_run_program(program, &["-c", cmd]),
+        (Some(u), None) => commands::try_run_program(program, &["--user", u]),
+        (None, None) => commands::try_run_program(program, &[]),
     }
+}
+
+/// Runs a userland program (e.g. "sh") with an optional user context (`--user <username>`
+/// when launching the standard shell). Returns `Ok(wait_status)` if the child process ran,
+/// or `Err(126 | 127)` if loading/spawning failed before execution.
+pub fn try_run_userland(program: &str, user: Option<&str>) -> Result<i32, i32> {
+    try_run_userland_exec(program, user, None)
 }
 
 /// Runs a userland program (e.g. "sh") with an optional user context (--user <username>

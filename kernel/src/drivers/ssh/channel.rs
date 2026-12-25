@@ -28,7 +28,13 @@ pub struct SessionShell {
 
 impl SessionShell {
     /// Wires up a session and lets it run.
-    pub fn start(channel_id: u32, user: &str, interactive: bool) -> KResult<SessionShell> {
+    pub fn start(
+        channel_id: u32,
+        user: &str,
+        interactive: bool,
+        has_pty: bool,
+        exec_cmd: Option<&str>,
+    ) -> KResult<SessionShell> {
         // Resolve full account identity (handling bootstrap mode when `/etc/passwd` does
         // not exist yet, and rejecting unknown, locked `usermod -L`, or `nologin`/`false`
         // accounts).
@@ -36,11 +42,16 @@ impl SessionShell {
             .ok_or(KError::PermissionDenied)?;
 
         let chan = session::create(
-            ChannelKind::Ssh { channel_id },
+            ChannelKind::Ssh {
+                channel_id,
+                pts_unit: 0,
+            },
             Some(String::from(user)),
         );
         chan.interactive_shell
             .store(interactive, core::sync::atomic::Ordering::Release);
+        chan.set_pty(has_pty);
+        *chan.exec_cmd.lock() = exec_cmd.map(String::from);
 
         let tid = match scheduler::spawn_blocked(
             "ssh-shell",
@@ -102,6 +113,7 @@ pub struct Channel {
 
     pub shell_started: bool,
 
+    pub pty_requested: bool,
     pub pty_cols: u32,
     pub pty_rows: u32,
 
@@ -117,6 +129,7 @@ impl Channel {
             peer_max_packet,
             recv_window: INITIAL_WINDOW,
             shell_started: false,
+            pty_requested: false,
             pty_cols: 80,
             pty_rows: 24,
             shell: None,
@@ -133,15 +146,25 @@ impl Channel {
     ) -> bool {
         match req_type {
             b"pty-req" => {
+                self.pty_requested = true;
+                self.pty_cols = cols;
+                self.pty_rows = rows;
+                if let Some(s) = &self.shell {
+                    s.chan.set_pty(true);
+                }
+                true
+            }
+            b"window-change" => {
                 self.pty_cols = cols;
                 self.pty_rows = rows;
                 true
             }
+            b"env" => true,
             b"shell" => {
                 if self.shell_started {
                     return false;
                 }
-                match SessionShell::start(self.local_id, user, true) {
+                match SessionShell::start(self.local_id, user, true, self.pty_requested, None) {
                     Ok(s) => {
                         self.shell = Some(s);
                         self.shell_started = true;
@@ -154,12 +177,18 @@ impl Channel {
                 if self.shell_started {
                     return false;
                 }
-                match SessionShell::start(self.local_id, user, false) {
+                let cmd_str = match cmd.and_then(|c| core::str::from_utf8(c).ok()) {
+                    Some(s) => s,
+                    None => return false,
+                };
+                match SessionShell::start(
+                    self.local_id,
+                    user,
+                    false,
+                    self.pty_requested,
+                    Some(cmd_str),
+                ) {
                     Ok(s) => {
-                        if let Some(c) = cmd {
-                            s.chan.push_input(c);
-                            s.chan.push_input(b"\nexit\n");
-                        }
                         self.shell = Some(s);
                         self.shell_started = true;
                         true
@@ -257,7 +286,8 @@ fn ssh_shell_entry(arg: usize) {
         }
     };
 
-    match crate::shell::try_run_userland(&shell_prog, user.as_deref()) {
+    let exec_cmd = chan.exec_cmd.lock().clone();
+    match crate::shell::try_run_userland_exec(&shell_prog, user.as_deref(), exec_cmd.as_deref()) {
         Ok(exit_code) => {
             *chan.shell_exit_status.lock() = Some(normalize_exit_status(exit_code));
         }

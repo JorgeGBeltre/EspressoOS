@@ -144,9 +144,20 @@ class FlashLayoutTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("ESPRESSO_APP_BIN"), "ESPRESSO_APP_BIN not set")
     def test_app_fits_factory(self):
-        n = os.path.getsize(os.environ["ESPRESSO_APP_BIN"])
+        min_headroom = {"16mb": 512 * 1024, "8mb": 128 * 1024}
+        n16 = os.path.getsize(os.environ["ESPRESSO_APP_BIN"])
+        n8_path = os.environ.get("ESPRESSO_APP_BIN_8MB")
+        n8 = os.path.getsize(n8_path) if n8_path else n16
+        sizes = {"16mb": n16, "8mb": n8}
         for key, csv, rs, _ in self.each():
-            self.assertLessEqual(n, rs["FACTORY_SIZE"], f"app image ({n} B) too big for {key}")
+            n = sizes[key]
+            limit = rs["FACTORY_SIZE"]
+            self.assertLessEqual(n, limit, f"app image ({n} B) too big for {key} ({limit} B)")
+            self.assertGreaterEqual(
+                limit - n,
+                min_headroom[key],
+                f"{key}: factory headroom ({limit - n} B) below safety threshold ({min_headroom[key]} B)",
+            )
 
 
 if __name__ == "__main__":

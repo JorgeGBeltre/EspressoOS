@@ -200,6 +200,33 @@ class TestSshExitStatus(unittest.TestCase):
         self.assertFalse(sim.on_request(b"shell"))
         self.assertFalse(sim.on_request(b"exec"))
 
+    def test_non_pty_exec_preserves_raw_lf_while_pty_applies_onlcr_and_allocates_pts_units(self):
+        def channel_write(data: bytes, has_pty: bool) -> bytes:
+            if not has_pty:
+                return data
+            return data.replace(b"\n", b"\r\n")
+
+        # Non-PTY `ssh board 'uname -s'` must remain 8-bit clean (`\n`, no `\r\n` binary corruption).
+        self.assertEqual(channel_write(b"EspressoOS\n", has_pty=False), b"EspressoOS\n")
+        self.assertEqual(channel_write(b"\x1f\x8b\x08\x00\x0a\xff", has_pty=False), b"\x1f\x8b\x08\x00\x0a\xff")
+        # Interactive PTY session translates `\n` -> `\r\n` (ONLCR).
+        self.assertEqual(channel_write(b"EspressoOS\n", has_pty=True), b"EspressoOS\r\n")
+
+        # Lowest-available pts/<n> allocation across concurrent SSH sessions.
+        open_units: set[int] = set()
+        def alloc_pts() -> int:
+            u = 0
+            while u in open_units:
+                u += 1
+            open_units.add(u)
+            return u
+
+        u0 = alloc_pts()
+        u1 = alloc_pts()
+        self.assertEqual((u0, u1), (0, 1))
+        open_units.remove(u0)
+        self.assertEqual(alloc_pts(), 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

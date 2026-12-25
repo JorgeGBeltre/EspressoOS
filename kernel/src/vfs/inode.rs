@@ -87,6 +87,10 @@ pub trait Inode: Send + Sync {
         Err(KError::InvalidArgument)
     }
 
+    fn fd_target(&self) -> Option<String> {
+        None
+    }
+
     fn create_symlink(&self, _name: &str, _target: &str) -> KResult<Arc<dyn Inode>> {
         Err(KError::NotSupported)
     }

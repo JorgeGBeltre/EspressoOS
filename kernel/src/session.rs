@@ -23,7 +23,7 @@ pub enum ChannelKind {
 
     /// One SSH channel. Bytes are parked here and moved onto the wire by the net
     /// task, so this arm has rings and can run out of room.
-    Ssh { channel_id: u32 },
+    Ssh { channel_id: u32, pts_unit: u32 },
 }
 
 pub struct SessionChannel {
@@ -47,8 +47,14 @@ pub struct SessionChannel {
     // The SSH channel outlives the shell process, which may already have been reaped.
     pub(crate) shell_exit_status: Mutex<Option<u32>>,
 
+    // Non-interactive command string for SSH `"exec"` (`<shell> -c <cmd>`).
+    pub(crate) exec_cmd: Mutex<Option<String>>,
+
     // True only for interactive `"shell"` requests (eligible for root console fallback).
     pub(crate) interactive_shell: AtomicBool,
+
+    // True when backed by a terminal (UART or SSH after `pty-req`); enables ONLCR.
+    pty_allocated: AtomicBool,
 
     open: AtomicBool,
 }
@@ -56,6 +62,14 @@ pub struct SessionChannel {
 impl SessionChannel {
     pub fn is_open(&self) -> bool {
         self.open.load(Ordering::Acquire)
+    }
+
+    pub fn has_pty(&self) -> bool {
+        self.pty_allocated.load(Ordering::Acquire)
+    }
+
+    pub fn set_pty(&self, enabled: bool) {
+        self.pty_allocated.store(enabled, Ordering::Release);
     }
 
     pub fn close(&self) {
@@ -114,6 +128,14 @@ impl SessionChannel {
             }
             ChannelKind::Ssh { .. } => {
                 let mut ring = self.from_session.lock();
+                if !self.has_pty() {
+                    let n = core::cmp::min(RING_CAP.saturating_sub(ring.len()), buf.len());
+                    if n == 0 {
+                        return Err(KError::WouldBlock);
+                    }
+                    ring.extend(buf[..n].iter().copied());
+                    return Ok(n);
+                }
                 let mut taken = 0usize;
                 for (body, nl) in onlcr_chunks(buf) {
                     let n = core::cmp::min(RING_CAP.saturating_sub(ring.len()), body.len());
@@ -282,22 +304,41 @@ static SESSIONS: Mutex<BTreeMap<SessionId, Arc<SessionChannel>>> = Mutex::new(BT
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
 pub fn create(kind: ChannelKind, user: Option<String>) -> Arc<SessionChannel> {
-    let id = match kind {
-        ChannelKind::Uart => UART_SESSION,
-        ChannelKind::Ssh { .. } => NEXT_ID.fetch_add(1, Ordering::Relaxed),
+    let mut map = SESSIONS.lock();
+    let (id, resolved_kind, is_pty) = match kind {
+        ChannelKind::Uart => (UART_SESSION, ChannelKind::Uart, true),
+        ChannelKind::Ssh { channel_id, .. } => {
+            let mut unit = 0u32;
+            while map.values().any(|c| {
+                c.is_open()
+                    && matches!(c.kind, ChannelKind::Ssh { pts_unit, .. } if pts_unit == unit)
+            }) {
+                unit += 1;
+            }
+            (
+                NEXT_ID.fetch_add(1, Ordering::Relaxed),
+                ChannelKind::Ssh {
+                    channel_id,
+                    pts_unit: unit,
+                },
+                false,
+            )
+        }
     };
     let chan = Arc::new(SessionChannel {
         id,
-        kind,
+        kind: resolved_kind,
         user,
         to_session: Mutex::new(VecDeque::new()),
         from_session: Mutex::new(VecDeque::new()),
         fg_pgid: AtomicU32::new(0),
         shell_exit_status: Mutex::new(None),
+        exec_cmd: Mutex::new(None),
         interactive_shell: AtomicBool::new(false),
+        pty_allocated: AtomicBool::new(is_pty),
         open: AtomicBool::new(true),
     });
-    SESSIONS.lock().insert(id, chan.clone());
+    map.insert(id, chan.clone());
     chan
 }
 
@@ -370,14 +411,20 @@ pub fn destroy(id: SessionId) {
     }
 }
 
-pub fn list_sessions() -> Vec<(SessionId, String, &'static str, bool)> {
+pub fn list_sessions() -> Vec<(SessionId, String, String, bool)> {
     let map = SESSIONS.lock();
     let mut out = Vec::new();
     for (&id, chan) in map.iter() {
         let user = chan.user.clone().unwrap_or_else(|| String::from("console"));
         let kind_str = match chan.kind {
-            ChannelKind::Uart => "tty0",
-            ChannelKind::Ssh { .. } => "pts/0",
+            ChannelKind::Uart => String::from("tty0"),
+            ChannelKind::Ssh { pts_unit, .. } => {
+                if chan.has_pty() {
+                    alloc::format!("pts/{}", pts_unit)
+                } else {
+                    alloc::format!("ssh/{}", pts_unit)
+                }
+            }
         };
         out.push((id, user, kind_str, chan.is_open()));
     }
@@ -406,7 +453,24 @@ impl SessionConsole {
 
 impl Inode for SessionConsole {
     fn kind(&self) -> InodeKind {
-        InodeKind::Device
+        if self.chan.has_pty() {
+            InodeKind::Device
+        } else {
+            InodeKind::Fifo
+        }
+    }
+
+    fn fd_target(&self) -> Option<String> {
+        match self.chan.kind {
+            ChannelKind::Uart => Some(String::from("/dev/console")),
+            ChannelKind::Ssh { pts_unit, .. } => {
+                if self.chan.has_pty() {
+                    Some(alloc::format!("/dev/pts/{}", pts_unit))
+                } else {
+                    Some(alloc::format!("pipe:[ssh-{}]", self.chan.id))
+                }
+            }
+        }
     }
 
     /// A channel has no length. Reporting 0 also keeps vfs::write's O_APPEND path

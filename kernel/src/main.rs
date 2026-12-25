@@ -556,9 +556,10 @@ fn install_userland() {
         println!("[kernel] userland: all binaries are up to date in EspFs");
     }
 
-    // LFS 13.1 canonical /bin symlinks ([ -> test, gunzip/zcat -> gzip, lastb -> last, egrep/fgrep -> grep)
+    // LFS 13.1 canonical /bin symlinks ([ -> test, bash -> sh, gunzip/zcat -> gzip, lastb -> last, egrep/fgrep -> grep)
     for (link, target) in [
         ("/bin/[", "/bin/test"),
+        ("/bin/bash", "/bin/sh"),
         ("/bin/gunzip", "/bin/gzip"),
         ("/bin/zcat", "/bin/gzip"),
         ("/bin/lastb", "/bin/last"),
@@ -772,6 +773,14 @@ fn init_etc_files() {
         }
     };
 
+    seed_if_missing(
+        "/etc/lfs-release",
+        b"13.1-systemd\n",
+    );
+    seed_if_missing(
+        "/etc/lsb-release",
+        b"DISTRIB_ID=\"EspressoOS\"\nDISTRIB_RELEASE=\"0.2.0-dev\"\nDISTRIB_CODENAME=\"lfs-13.1-systemd\"\nDISTRIB_DESCRIPTION=\"EspressoOS (LFS 13.1-systemd inspired)\"\n",
+    );
     seed_if_missing(
         "/etc/nsswitch.conf",
         b"# /etc/nsswitch.conf (LFS 13.1)\npasswd: files\ngroup: files\nhosts: files dns\n",

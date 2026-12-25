@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use libc::{arg, println, seek};
+use libc::{arg, println, readlink, seek};
 
 #[no_mangle]
 pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
@@ -21,8 +21,23 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         i += 1;
     }
 
-    // On EspressoOS, character devices and streams fail seek with -ESPIPE (< 0).
-    // Regular files return the current seek position (>= 0).
+    let mut link_buf = [0u8; 64];
+    let rl = readlink("/proc/self/fd/0", &mut link_buf);
+    if rl > 0 {
+        let target = core::str::from_utf8(&link_buf[..rl as usize]).unwrap_or("");
+        if target.starts_with("/dev/") {
+            if !silent {
+                println!("{}", target);
+            }
+            return 0;
+        }
+        if !silent {
+            println!("not a tty");
+        }
+        return 1;
+    }
+
+    // Fallback if /proc is not mounted: character devices fail seek with -ESPIPE (< 0).
     let is_tty = seek(0, 0, 1) < 0;
 
     if is_tty {

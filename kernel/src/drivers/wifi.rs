@@ -41,7 +41,15 @@ const LINK_CHECK_MS: u64 = 5_000;
 
 const SSH_RX_SIZE: usize = 4096;
 const SSH_TX_SIZE: usize = 4096;
+const SSH_LISTENER_SLOTS: usize = 2;
 const SSH_CLOSE_TIMEOUT_MS: u64 = 2_000;
+
+struct SshSlot {
+    handle: smoltcp::iface::SocketHandle,
+    conn: Connection,
+    active: bool,
+    close_deadline: Option<u64>,
+}
 
 pub const OTA_PORT: u16 = 3300;
 const OTA_RX_SIZE: usize = 8192;
@@ -578,14 +586,26 @@ pub fn net_task(_arg: usize) {
     }
     let echo_handle = sockets_set.add(echo);
 
-    let ssh_rx = tcp::SocketBuffer::new(alloc::vec![0u8; SSH_RX_SIZE]);
-    let ssh_tx = tcp::SocketBuffer::new(alloc::vec![0u8; SSH_TX_SIZE]);
-    let mut ssh_sock = tcp::Socket::new(ssh_rx, ssh_tx);
-    ssh_sock.set_ack_delay(None);
-    if let Err(e) = ssh_sock.listen(SSH_PORT) {
-        println!("[ssh] ERROR listen({}): {:?}", SSH_PORT, e);
-    }
-    let ssh_handle = sockets_set.add(ssh_sock);
+    let mut hw_rng = HwRng::new(rng);
+    let host_key = HostKey::load_or_generate(&mut hw_rng);
+    crate::drivers::ssh::announce_host_key(&host_key);
+
+    let mut ssh_slots: [SshSlot; SSH_LISTENER_SLOTS] = core::array::from_fn(|_| {
+        let ssh_rx = tcp::SocketBuffer::new(alloc::vec![0u8; SSH_RX_SIZE]);
+        let ssh_tx = tcp::SocketBuffer::new(alloc::vec![0u8; SSH_TX_SIZE]);
+        let mut ssh_sock = tcp::Socket::new(ssh_rx, ssh_tx);
+        ssh_sock.set_ack_delay(None);
+        if let Err(e) = ssh_sock.listen(SSH_PORT) {
+            println!("[ssh] ERROR listen({}): {:?}", SSH_PORT, e);
+        }
+        let handle = sockets_set.add(ssh_sock);
+        SshSlot {
+            handle,
+            conn: Connection::new(HwRng::new(rng)),
+            active: false,
+            close_deadline: None,
+        }
+    });
 
     let ota_rx = tcp::SocketBuffer::new(alloc::vec![0u8; OTA_RX_SIZE]);
     let ota_tx = tcp::SocketBuffer::new(alloc::vec![0u8; OTA_TX_SIZE]);
@@ -595,14 +615,6 @@ pub fn net_task(_arg: usize) {
     }
     let ota_handle = sockets_set.add(ota_sock);
     let mut ota_receiving = false;
-
-    let mut hw_rng = HwRng::new(rng);
-    let host_key = HostKey::load_or_generate(&mut hw_rng);
-    crate::drivers::ssh::announce_host_key(&host_key);
-
-    let mut ssh_conn = Connection::new(hw_rng);
-    let mut ssh_active = false;
-    let mut ssh_close_deadline: Option<u64> = None;
 
     let mut have_ip = false;
     // Estado de asociación rastreado entre iteraciones: entramos aquí ya asociados
@@ -737,43 +749,44 @@ pub fn net_task(_arg: usize) {
             // what actually frees a finished session's fd table and its channel.
             crate::scheduler::process::reap_orphans();
 
-            {
-                let sock = sockets.get_mut::<tcp::Socket>(ssh_handle);
+            for slot in ssh_slots.iter_mut() {
+                let sock = sockets.get_mut::<tcp::Socket>(slot.handle);
 
                 if !sock.is_open() {
-                    ssh_close_deadline = None;
+                    slot.close_deadline = None;
                     let _ = sock.listen(SSH_PORT);
-                    if ssh_active {
+                    if slot.active {
                         // The socket went away without a clean SSH close. Tear the
                         // session down anyway, or its shell task would sit on a
                         // channel no client can reach.
-                        ssh_conn.shutdown();
+                        slot.conn.shutdown();
                     }
-                    ssh_active = false;
+                    slot.active = false;
                 }
-                if ssh_active
+                if slot.active
                     && (!sock.is_active()
                         || (sock.may_send() && !sock.may_recv() && sock.recv_queue() == 0))
                 {
                     sock.close();
-                    ssh_close_deadline = sock
+                    slot.close_deadline = sock
                         .is_open()
                         .then(|| uptime_ms().saturating_add(SSH_CLOSE_TIMEOUT_MS));
-                    ssh_conn.shutdown();
-                    ssh_active = false;
+                    slot.conn.shutdown();
+                    slot.active = false;
                 }
                 // is_active() also covers TCP teardown. Start SSH only on a new connection,
-                // close orphaned half-closed probes, and bound lingering FIN/CLOSING states.
-                if !ssh_active {
+                // close orphaned half-closed probes, and bound lingering FIN/CLOSING states
+                // while sibling listener slots continue accepting incoming SYNs immediately.
+                if !slot.active {
                     match sock.state() {
                         tcp::State::SynReceived | tcp::State::Established => {
-                            ssh_close_deadline = None;
-                            ssh_conn = Connection::new(HwRng::new(rng));
-                            ssh_active = true;
+                            slot.close_deadline = None;
+                            slot.conn = Connection::new(HwRng::new(rng));
+                            slot.active = true;
                         }
                         tcp::State::CloseWait => {
                             sock.close();
-                            ssh_close_deadline = sock
+                            slot.close_deadline = sock
                                 .is_open()
                                 .then(|| uptime_ms().saturating_add(SSH_CLOSE_TIMEOUT_MS));
                         }
@@ -782,14 +795,14 @@ pub fn net_task(_arg: usize) {
                         | tcp::State::Closing
                         | tcp::State::LastAck => {
                             let now = uptime_ms();
-                            match ssh_close_deadline {
+                            match slot.close_deadline {
                                 Some(deadline) if now >= deadline => {
                                     sock.abort();
-                                    ssh_close_deadline = None;
+                                    slot.close_deadline = None;
                                     let _ = sock.listen(SSH_PORT);
                                 }
                                 None => {
-                                    ssh_close_deadline =
+                                    slot.close_deadline =
                                         Some(now.saturating_add(SSH_CLOSE_TIMEOUT_MS));
                                 }
                                 Some(_) => {}
@@ -798,34 +811,34 @@ pub fn net_task(_arg: usize) {
                         _ => {}
                     }
                 }
-                if ssh_active {
+                if slot.active {
                     let mut transport = TcpTransport { sock };
-                    match ssh_conn.pump(&mut transport, &host_key) {
+                    match slot.conn.pump(&mut transport, &host_key) {
                         Ok(()) => {
-                            if ssh_conn.is_closed() {
-                                ssh_conn.shutdown();
+                            if slot.conn.is_closed() {
+                                slot.conn.shutdown();
                                 transport.close();
-                                ssh_close_deadline = transport
+                                slot.close_deadline = transport
                                     .sock
                                     .is_open()
                                     .then(|| uptime_ms().saturating_add(SSH_CLOSE_TIMEOUT_MS));
-                                ssh_active = false;
+                                slot.active = false;
                             }
                         }
                         Err(e) => {
                             if e != KError::WouldBlock {
                                 println!(
                                     "[ssh] pump ERROR in state {:?}: {:?}",
-                                    ssh_conn.state(),
+                                    slot.conn.state(),
                                     e
                                 );
-                                ssh_conn.shutdown();
+                                slot.conn.shutdown();
                                 transport.close();
-                                ssh_close_deadline = transport
+                                slot.close_deadline = transport
                                     .sock
                                     .is_open()
                                     .then(|| uptime_ms().saturating_add(SSH_CLOSE_TIMEOUT_MS));
-                                ssh_active = false;
+                                slot.active = false;
                             }
                         }
                     }

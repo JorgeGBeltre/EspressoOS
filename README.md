@@ -818,7 +818,7 @@ EspressoOS/
 │   │   ├── prelude.rs       # Memory layout, system constants, and prelude imports
 │   │   └── session.rs       # Session channels (UART / SSH)
 │   └── Cargo.toml
-├── tools/                   # Partition generation tools and test scripts (323 host unit tests)
+├── tools/                   # Partition generation tools and test scripts (324 host unit tests)
 ├── userland/                # no_std userland workspace (executes from PSRAM)
 │   ├── apps/src/bin/        # Source code for 238 userland binaries (/bin/*)
 │   ├── libc/                # Userland base library: _start, syscall wrappers, allocator
@@ -1179,7 +1179,7 @@ Selected with `--features flash-8mb` (constants in `kernel/src/prelude.rs`, tabl
 - **Phase 29 — LFS 13.1-systemd Phases LFS-1..LFS-4 Expansion Within 8 MB Hardware Budget**:
   - Added canonical `/dev/{fd,stdin,stdout,stderr}` symlinks and `/dev/pts` directory in `DevFs`, persistent TRNG-seeded `/etc/machine-id`, per-process POSIX supplementary groups (`groups[8]` resolved from `/etc/group` and enforced across VFS DAC checks), `/proc/sessions` messaging/termination control, live DHCP routes in `/proc/net/route`, UDP/ICMP multi-hop `traceroute` socket `ioctl`s (`IP_TTL`, `ICMP_BIND_UDP`, `ICMP_GET_LAST_PEER`), and CPU core affinity sub-ops (`Syscall::Priority` `op=2..3`).
   - Upgraded `ip` (`addr`/`link`/`route`/`neigh`), `ls` (`dir`/`vdir`), `hostname` (`dnsdomainname`, `-s/-d/-f/-i`), `init` & `systemctl` (`.service.d/*.conf` drop-ins and `mask`/`unmask`), `coredumpctl` (`clear`/`clean`), `id` (`-G`), and `groups`.
-  - Expanded userland suite from 210 to **238 dynamic ELF binaries** (+ 14 `/bin` symlinks) with `scp`, `traceroute`, `systemd-machine-id-setup` (`systemd-id128`), `loginctl`, `networkctl`, `resolvectl`, `shutdown` (`halt`), `chsh`, `chfn`, `groupmod`, `gpasswd`, `pwck`, `grpck`, `faillog`, `wall`, `mesg`, `lz4` (`unlz4`, `lz4cat`), `zgrep`, `blkid`, `fsck`, `hwclock`, `sha1sum`, `numfmt`, `namei`, `whereis`, `more`, `tload`, and `taskset` — fitting cleanly within both 16 MB (`2,334,768 / 4,194,304 B`, `55.67%`) and 8 MB XIAO ESP32-S3 budgets (`2,334,784 / 2,621,440 B` `factory`, `286,656 B` headroom; `1,346,476 / 1,470,464 B` active `EspFs` half), validated across **323 automated tests passing with 100% success rate**.
+  - Expanded userland suite from 210 to **238 dynamic ELF binaries** (+ 14 `/bin` symlinks) with `scp`, `traceroute`, `systemd-machine-id-setup` (`systemd-id128`), `loginctl`, `networkctl`, `resolvectl`, `shutdown` (`halt`), `chsh`, `chfn`, `groupmod`, `gpasswd`, `pwck`, `grpck`, `faillog`, `wall`, `mesg`, `lz4` (`unlz4`, `lz4cat`), `zgrep`, `blkid`, `fsck`, `hwclock`, `sha1sum`, `numfmt`, `namei`, `whereis`, `more`, `tload`, and `taskset` — fitting cleanly within both 16 MB (`2,334,768 / 4,194,304 B`, `55.67%`) and 8 MB XIAO ESP32-S3 budgets (`2,334,784 / 2,621,440 B` `factory`, `286,656 B` headroom; `1,346,476 / 1,470,464 B` active `EspFs` half), validated across **324 automated tests passing with 100% success rate**.
 
 ### [0.1.0] - 2026-08-06
 

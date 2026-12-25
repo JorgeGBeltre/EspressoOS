@@ -105,6 +105,7 @@ jobs:
             /tmp/espressoos-factory-check.bin
           ESPRESSO_APP_BIN=/tmp/espressoos-factory-check.bin \
           ESPRESSO_APP_BIN_8MB=/tmp/espressoos-factory-8mb-check.bin \
+          ESPRESSO_REQUIRE_USERLAND_IMG=1 \
             python tools/tests/flash_layout_tests.py
           rm -f /tmp/espressoos-factory-check.bin /tmp/espressoos-factory-8mb-check.bin
 

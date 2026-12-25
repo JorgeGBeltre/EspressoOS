@@ -584,4 +584,11 @@ SECTIONS {{\n\
         writeln!(f, "    (\"{name}\", include_bytes!(\"{ps}\")),").unwrap();
     }
     writeln!(f, "];").unwrap();
+
+    let repo_target = PathBuf::from(&manifest).parent().unwrap().join("target");
+    let _ = fs::create_dir_all(&repo_target);
+    let _ = fs::write(
+        repo_target.join("userland_img_dir.txt"),
+        img_dir.to_string_lossy().as_bytes(),
+    );
 }

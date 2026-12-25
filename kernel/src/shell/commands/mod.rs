@@ -135,11 +135,19 @@ pub fn end_redirect(saved: Option<vfs::Fd>) {
 /// grows any.
 const EXEC_PRIO: u8 = 20;
 
+/// Spawns `/bin/<name>` (or a path containing `/`) and waits for termination.
+///
+/// Distinguishes pre-exec spawn failures (`Err(126 | 127)`) from an executed child's
+/// wait status (`Ok(status)`, where negative values `-sig` denote signal death).
+pub fn try_run_program(name: &str, args: &[&str]) -> Result<i32, i32> {
+    let pid = spawn_child(name, args, STDIN, STDOUT, &[])?;
+    Ok(wait_all(&[pid]))
+}
+
 /// Runs a program from `/bin` (or a path, if the name has a slash) and waits.
 fn try_exec(name: &str, args: &[&str]) -> i32 {
-    match spawn_child(name, args, STDIN, STDOUT, &[]) {
-        Ok(pid) => wait_all(&[pid]),
-        Err(code) => code,
+    match try_run_program(name, args) {
+        Ok(code) | Err(code) => code,
     }
 }
 

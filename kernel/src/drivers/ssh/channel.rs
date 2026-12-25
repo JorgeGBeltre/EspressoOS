@@ -28,7 +28,7 @@ pub struct SessionShell {
 
 impl SessionShell {
     /// Wires up a session and lets it run.
-    pub fn start(channel_id: u32, user: &str) -> KResult<SessionShell> {
+    pub fn start(channel_id: u32, user: &str, interactive: bool) -> KResult<SessionShell> {
         // Resolve full account identity (handling bootstrap mode when `/etc/passwd` does
         // not exist yet, and rejecting unknown, locked `usermod -L`, or `nologin`/`false`
         // accounts).
@@ -39,6 +39,8 @@ impl SessionShell {
             ChannelKind::Ssh { channel_id },
             Some(String::from(user)),
         );
+        chan.interactive_shell
+            .store(interactive, core::sync::atomic::Ordering::Release);
 
         let tid = match scheduler::spawn_blocked(
             "ssh-shell",
@@ -135,26 +137,36 @@ impl Channel {
                 self.pty_rows = rows;
                 true
             }
-            b"shell" => match SessionShell::start(self.local_id, user) {
-                Ok(s) => {
-                    self.shell = Some(s);
-                    self.shell_started = true;
-                    true
+            b"shell" => {
+                if self.shell_started {
+                    return false;
                 }
-                Err(_) => false,
-            },
-            b"exec" => match SessionShell::start(self.local_id, user) {
-                Ok(s) => {
-                    if let Some(c) = cmd {
-                        s.chan.push_input(c);
-                        s.chan.push_input(b"\nexit\n");
+                match SessionShell::start(self.local_id, user, true) {
+                    Ok(s) => {
+                        self.shell = Some(s);
+                        self.shell_started = true;
+                        true
                     }
-                    self.shell = Some(s);
-                    self.shell_started = true;
-                    true
+                    Err(_) => false,
                 }
-                Err(_) => false,
-            },
+            }
+            b"exec" => {
+                if self.shell_started {
+                    return false;
+                }
+                match SessionShell::start(self.local_id, user, false) {
+                    Ok(s) => {
+                        if let Some(c) = cmd {
+                            s.chan.push_input(c);
+                            s.chan.push_input(b"\nexit\n");
+                        }
+                        self.shell = Some(s);
+                        self.shell_started = true;
+                        true
+                    }
+                    Err(_) => false,
+                }
+            }
             _ => false,
         }
     }
@@ -164,6 +176,10 @@ impl Channel {
             Some(s) => scheduler::process::has_exited(s.pid),
             None => false,
         }
+    }
+
+    pub fn shell_exit_status(&self) -> Option<u32> {
+        *self.shell.as_ref()?.chan.shell_exit_status.lock()
     }
 
     pub fn has_output(&self) -> bool {
@@ -206,9 +222,23 @@ impl Channel {
     }
 }
 
+fn normalize_exit_status(code: i32) -> u32 {
+    if (-31..=-2).contains(&code) {
+        (128 + (-code)) as u32
+    } else if code == -1 {
+        134
+    } else {
+        (code & 0xff) as u32
+    }
+}
+
 fn ssh_shell_entry(arg: usize) {
     let chan_id = arg as u32;
-    let user = session::get(chan_id).and_then(|c| c.user.clone());
+    let chan = match session::get(chan_id) {
+        Some(c) => c,
+        None => return,
+    };
+    let user = chan.user.clone();
 
     // Start in the account's home directory (falling back to "/" if not yet created)
     // and execute its configured login shell rather than unconditionally hardcoding "sh".
@@ -222,23 +252,34 @@ fn ssh_shell_entry(arg: usize) {
                 crate::shell::commands::STDOUT,
                 b"ssh: account unavailable\n",
             );
-            session::destroy(chan_id);
+            *chan.shell_exit_status.lock() = Some(126);
             return;
         }
     };
 
-    let exit_code = crate::shell::run_userland(&shell_prog, user.as_deref());
-    if exit_code < 0 {
-        // Never drop an unprivileged remote SSH user into the in-kernel emergency shell,
-        // whose built-in commands call hardware/OTA/reset routines directly.
-        if scheduler::process::caller_creds().0 == 0 {
-            crate::shell::run_session(user.as_deref());
-        } else {
-            crate::shell::commands::write_all(
-                crate::shell::commands::STDOUT,
-                b"ssh: unable to spawn login shell (slots busy)\n",
-            );
-            session::destroy(chan_id);
+    match crate::shell::try_run_userland(&shell_prog, user.as_deref()) {
+        Ok(exit_code) => {
+            *chan.shell_exit_status.lock() = Some(normalize_exit_status(exit_code));
+        }
+        Err(spawn_code) => {
+            // Never drop an unprivileged remote SSH user (or a non-interactive `exec`
+            // request) into the in-kernel emergency shell, whose built-in commands call
+            // hardware/OTA/reset routines directly.
+            let is_interactive = chan
+                .interactive_shell
+                .load(core::sync::atomic::Ordering::Acquire);
+            if is_interactive && scheduler::process::caller_creds().0 == 0 {
+                crate::shell::run_session(user.as_deref());
+                if chan.is_open() {
+                    *chan.shell_exit_status.lock() = Some(0);
+                }
+            } else {
+                crate::shell::commands::write_all(
+                    crate::shell::commands::STDOUT,
+                    b"ssh: unable to spawn login shell\n",
+                );
+                *chan.shell_exit_status.lock() = Some(normalize_exit_status(spawn_code));
+            }
         }
     }
 }

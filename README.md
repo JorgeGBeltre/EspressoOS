@@ -73,6 +73,7 @@ EspressoOS boots and executes on physical ESP32-S3 hardware. The system acquires
 - **Hardened SSH-2.0 Server**: Server supporting curve25519-sha256, ssh-ed25519, and chacha20-poly1305@openssh.com.
   - **Persistent Host Key**: Unique Ed25519 host key generated via hardware TRNG on first boot and persisted to NVS flash sector 1 (`0x0000_A000`, `ESHK` format).
   - **Public-Key Authentication**: Supports OpenSSH `ssh-ed25519` keys in `/etc/authorized_keys` with constant-time cryptographic verification (`ct_eq`).
+  - **Remote exit status**: OpenSSH receives the userland shell exit code when available. For example, `ssh board 'exit 7'` returns status 7. Run `python tools/tests/ssh_exit_status.py board` with a configured SSH host alias to check success and failure cases.
   - **Connection Resilience**: 60s authentication deadline, 300s session idle timeout, and clean TCP socket teardown on remote FIN/RST (`CloseWait`).
 - **`passwd` Command & Dedicated KDF**: Userland application `/bin/passwd` creates or updates `/etc/passwd` in persistent flash storage (EspFs) using a formal Key Derivation Function: **PBKDF2-HMAC-SHA256 (RFC 8018)** with 1,000 iterations and a 16-byte hardware TRNG salt (`$pbkdf2-sha256$i=1000$<salt-hex>$<hash-hex>`), with constant-time verification (`ct_eq`) and backward compatibility for legacy hashes.
 - **Persistent EspFs & LittleFs Filesystems & VFS**: Log-structured `EspFs` on `/` (7.8 MB NOR flash) and hierarchical `LittleFs` auto-mounted on `/mnt/lfs` (60 KB NOR flash @ `0x0001_1000`, `ELFS` header + IEEE CRC32), both verified surviving physical hardware reboots (`RTC_SW_SYS_RST`) with symlinks, POSIX DAC modes, atomic rename, `chroot` root confinement, and advisory `flock`.
@@ -336,7 +337,7 @@ The system integrates identity management and user authentication for the SSH se
   - **Bounded RX Buffer**: Socket ingress is strictly bounded (`MAX_RX_BUFFER_SIZE = 8192`), preventing memory exhaustion and denial-of-service (OOM) attacks against the kernel heap.
   - **Auth Timeout**: Non-authenticated sessions terminate after 60 seconds of inactivity.
   - **Idle Timeout**: Interactive sessions terminate after 300 seconds (5 minutes) of silence.
-  - **TCP FIN/RST Teardown**: Sockets in `CloseWait` or abruptly closed by the client are immediately torn down, freeing the session shell and channel.
+  - **TCP teardown**: A closing socket no longer starts a new SSH session. A two-second TCP teardown deadline bounds lingering `FIN`/`CLOSING` states so a missing final ACK cannot block the only listener indefinitely. To test five consecutive logins, run `python tools/tests/ssh_reconnect.py board` with a configured SSH host alias.
 
 #### Boot Warnings & Credentials Reset
 - **Kernel Boot Behavior** (`kernel/src/main.rs`):
@@ -720,6 +721,8 @@ The system includes **210 userland binaries** in `/bin` (plus 6 canonical symlin
 ### System Prompts
 - Serial Console (`/bin/sh`): `EspressoOS:~$`
 - SSH Session (`/bin/sh` over SSH): `youareme@EspressoOS:~$` (or authenticated username).
+
+After five minutes without input from the client, the SSH server sends `Session idle timeout (300s)` before closing. If the transport cannot accept the full message, the server retries the remaining bytes for up to 1.5 seconds. Run `python tools/tests/ssh_idle_timeout.py board` with a key-based SSH alias to check the reason reported by OpenSSH.
 
 ### Redirection
 Input, output, and error redirection uses `<` (stdin), `>` (truncate stdout), `>>` (append stdout), `2>` (stderr to file), and `2>&1` (merge stderr into stdout), modifying child file descriptor mappings on `spawn`.

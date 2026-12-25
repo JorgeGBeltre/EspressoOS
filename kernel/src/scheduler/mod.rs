@@ -29,6 +29,24 @@ pub fn set_task_priority(tid: Tid, prio: u8) {
     });
 }
 
+pub fn get_task_affinity(tid: Tid) -> Option<Option<usize>> {
+    with_sched(|s| s.tasks.get(&tid).map(|t| t.affinity)).flatten()
+}
+
+pub fn set_task_affinity(tid: Tid, affinity: Option<usize>) -> KResult<()> {
+    match with_sched(|s| {
+        if let Some(t) = s.tasks.get_mut(&tid) {
+            t.affinity = affinity;
+            Ok(())
+        } else {
+            Err(KError::NotFound)
+        }
+    }) {
+        Some(r) => r,
+        None => Err(KError::NotFound),
+    }
+}
+
 pub fn task_stack_bounds(tid: Tid) -> Option<(usize, usize)> {
     with_sched(|s| {
         s.tasks

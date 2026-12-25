@@ -49,6 +49,11 @@ const APPS: &[&str] = &[
     "pstree", "pidof", "killall", "pmap", "pwdx",
     "findmnt", "mountpoint", "lsblk", "lslocks", "uuidgen", "ss",
     "gzip", "awk",
+    "scp", "traceroute",
+    "systemd-machine-id-setup", "loginctl", "networkctl", "resolvectl", "shutdown",
+    "chsh", "chfn", "groupmod", "gpasswd", "pwck", "grpck", "faillog", "wall", "mesg",
+    "lz4", "zgrep", "blkid", "fsck", "hwclock", "sha1sum", "numfmt", "namei", "whereis", "more",
+    "tload", "taskset",
 ];
 
 // Every binary links at the same address and the loader relocates it into whatever
@@ -530,6 +535,16 @@ SECTIONS {{\n\
     let out_dir = env::var("OUT_DIR").unwrap();
     let img_dir = Path::new(&out_dir).join("userland_img");
     fs::create_dir_all(&img_dir).unwrap();
+    if let Ok(entries) = fs::read_dir(&img_dir) {
+        let wanted: HashSet<&str> = APPS.iter().copied().collect();
+        for entry in entries.flatten() {
+            if let Some(fname) = entry.file_name().to_str() {
+                if !wanted.contains(fname) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
 
     let mut f = File::create(Path::new(&out_dir).join("userland_bin.rs")).unwrap();
     writeln!(
@@ -569,4 +584,11 @@ SECTIONS {{\n\
         writeln!(f, "    (\"{name}\", include_bytes!(\"{ps}\")),").unwrap();
     }
     writeln!(f, "];").unwrap();
+
+    let repo_target = PathBuf::from(&manifest).parent().unwrap().join("target");
+    let _ = fs::create_dir_all(&repo_target);
+    let _ = fs::write(
+        repo_target.join("userland_img_dir.txt"),
+        img_dir.to_string_lossy().as_bytes(),
+    );
 }

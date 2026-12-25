@@ -327,10 +327,25 @@ pub fn connect(fd: i32, addr: &sockaddr_in) -> isize {
 }
 
 pub const SO_RCVTIMEO: u32 = 0x1006;
+pub const IP_TTL: u32 = 0x1007;
+pub const ICMP_GET_LAST_PEER: u32 = 0x1008;
+pub const ICMP_BIND_UDP: u32 = 0x1009;
 pub const FIONBIO: u32 = 0x5421;
 
 pub fn setsockopt_timeout(fd: i32, timeout_ms: u32) -> isize {
     ioctl(fd, SO_RCVTIMEO, timeout_ms as usize)
+}
+
+pub fn setsockopt_ttl(fd: i32, ttl: u8) -> isize {
+    ioctl(fd, IP_TTL, ttl as usize)
+}
+
+pub fn icmp_bind_udp(fd: i32, local_udp_port: u16) -> isize {
+    ioctl(fd, ICMP_BIND_UDP, local_udp_port as usize)
+}
+
+pub fn icmp_last_peer(fd: i32, out_ip: &mut [u8; 4]) -> bool {
+    ioctl(fd, ICMP_GET_LAST_PEER, out_ip.as_mut_ptr() as usize) > 0
 }
 
 pub fn set_nonblocking(fd: i32, nonblocking: bool) -> isize {
@@ -543,8 +558,84 @@ pub fn setpriority(pid: u32, nice: i32) -> isize {
     unsafe { syscall(48, 1, pid as usize, (nice as isize) as usize, 0, 0, 0) }
 }
 
+pub fn sched_getaffinity(pid: u32) -> core::result::Result<u32, isize> {
+    let r = unsafe { syscall(48, 2, pid as usize, 0, 0, 0, 0) };
+    if r < 0 {
+        Err(r)
+    } else {
+        Ok(r as u32)
+    }
+}
+
+pub fn sched_setaffinity(pid: u32, mask: u32) -> isize {
+    unsafe { syscall(48, 3, pid as usize, mask as usize, 0, 0, 0) }
+}
+
 pub fn umask(mask: u16) -> u16 {
     (unsafe { syscall(49, mask as usize, 0, 0, 0, 0, 0) } & 0o0777) as u16
+}
+
+#[inline(never)]
+pub fn puts(s: &str) {
+    if !s.is_empty() {
+        let _ = write(1, s.as_bytes());
+    }
+}
+
+#[inline(never)]
+pub fn putln(s: &str) {
+    puts(s);
+    let _ = write(1, b"\n");
+}
+
+#[inline(never)]
+pub fn eputs(s: &str) {
+    if !s.is_empty() {
+        let _ = write(2, s.as_bytes());
+    }
+}
+
+#[inline(never)]
+pub fn eputln(s: &str) {
+    eputs(s);
+    let _ = write(2, b"\n");
+}
+
+#[inline(never)]
+pub fn put_u64(mut v: u64) {
+    if v == 0 {
+        let _ = write(1, b"0");
+        return;
+    }
+    let mut tmp = [0u8; 20];
+    let mut k = 0usize;
+    while v > 0 {
+        tmp[k] = b'0' + (v % 10) as u8;
+        v /= 10;
+        k += 1;
+    }
+    let mut out = [0u8; 20];
+    for i in 0..k {
+        out[i] = tmp[k - 1 - i];
+    }
+    let _ = write(1, &out[..k]);
+}
+
+#[inline(always)]
+pub fn put_u32(v: u32) {
+    put_u64(v as u64);
+}
+
+#[inline(never)]
+pub fn ascii_str(b: &[u8]) -> &str {
+    let mut end = b.len();
+    for (i, &c) in b.iter().enumerate() {
+        if c >= 0x80 {
+            end = i;
+            break;
+        }
+    }
+    unsafe { core::str::from_utf8_unchecked(&b[..end]) }
 }
 
 fn format_env_path<'a>(buf: &'a mut [u8; 32], suffix: &[u8]) -> &'a str {

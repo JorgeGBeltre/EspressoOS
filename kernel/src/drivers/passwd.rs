@@ -243,6 +243,101 @@ pub fn lookup_credentials(user: &str) -> Option<(u16, u16)> {
     resolve_login_identity(user).map(|r| (r.uid, r.gid))
 }
 
+/// Parses `/etc/group` (`name:pw:gid:member1,member2`) and returns up to 8 unique GIDs
+/// for `user`, always beginning with `primary_gid`.
+pub fn parse_group_memberships(
+    group_doc: &str,
+    user: &str,
+    primary_gid: u16,
+) -> ([u16; crate::scheduler::process::MAX_SUPP_GROUPS], u8) {
+    let mut out = [0u16; crate::scheduler::process::MAX_SUPP_GROUPS];
+    out[0] = primary_gid;
+    let mut count = 1usize;
+    if !valid_user_name(user) {
+        return (out, count as u8);
+    }
+    for raw_line in group_doc.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split(':');
+        let gname = match parts.next().map(str::trim) {
+            Some(g) if !g.is_empty() => g,
+            _ => continue,
+        };
+        let _pw = parts.next();
+        let gid: u16 = match parts.next().and_then(|s| s.trim().parse::<u16>().ok()) {
+            Some(v) => v,
+            None => continue,
+        };
+        let members = parts.next().unwrap_or("");
+        let is_member = gname == user || members.split(',').any(|m| m.trim() == user);
+        if is_member && !out[..count].contains(&gid) {
+            if count < out.len() {
+                out[count] = gid;
+                count += 1;
+            }
+        }
+    }
+    (out, count as u8)
+}
+
+fn read_etc_group_text() -> Option<String> {
+    let inode = crate::vfs::mount::resolve("/etc/group").ok()?;
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 512];
+    while raw.len() < MAX_PASSWD_BYTES {
+        let want = (MAX_PASSWD_BYTES - raw.len()).min(chunk.len());
+        match inode.read_at(raw.len() as u64, &mut chunk[..want]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+        }
+    }
+    String::from_utf8(raw).ok()
+}
+
+pub fn lookup_user_groups(
+    user: &str,
+    primary_gid: u16,
+) -> ([u16; crate::scheduler::process::MAX_SUPP_GROUPS], u8) {
+    match read_etc_group_text() {
+        Some(doc) => parse_group_memberships(&doc, user, primary_gid),
+        None => {
+            let mut out = [0u16; crate::scheduler::process::MAX_SUPP_GROUPS];
+            out[0] = primary_gid;
+            (out, 1)
+        }
+    }
+}
+
+pub fn lookup_uid_groups(
+    uid: u16,
+    primary_gid: u16,
+) -> ([u16; crate::scheduler::process::MAX_SUPP_GROUPS], u8) {
+    let user = match read_passwd_state() {
+        PasswdState::Configured(records) => records
+            .into_iter()
+            .find(|r| r.uid == uid)
+            .map(|r| r.user),
+        _ => None,
+    }
+    .unwrap_or_else(|| {
+        if uid == 0 {
+            String::from("root")
+        } else {
+            String::new()
+        }
+    });
+    if user.is_empty() {
+        let mut out = [0u16; crate::scheduler::process::MAX_SUPP_GROUPS];
+        out[0] = primary_gid;
+        (out, 1)
+    } else {
+        lookup_user_groups(&user, primary_gid)
+    }
+}
+
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
 fn hex_push(byte: u8, out: &mut String) {

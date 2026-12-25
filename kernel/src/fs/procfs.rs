@@ -1028,14 +1028,23 @@ type         : rng\n"
             ProcFsFile::PidStatus(pid) => {
                 let pt = crate::scheduler::process::PROCESS_TABLE.lock();
                 if let Some(proc) = pt.table.get(pid) {
+                    let mut grp_str = alloc::string::String::new();
+                    let ng = (proc.ngroups as usize).min(crate::scheduler::process::MAX_SUPP_GROUPS);
+                    for (idx, &g) in proc.groups[..ng].iter().enumerate() {
+                        if idx > 0 {
+                            grp_str.push(' ');
+                        }
+                        grp_str.push_str(&alloc::format!("{}", g));
+                    }
                     alloc::format!(
-                        "Name:\t{}\nPid:\t{}\nPPid:\t{}\nPGid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nNice:\t{}\nUmask:\t{:04o}\nState:\t{:?}\nExitCode:\t{}\n",
+                        "Name:\t{}\nPid:\t{}\nPPid:\t{}\nPGid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nGroups:\t{}\nNice:\t{}\nUmask:\t{:04o}\nState:\t{:?}\nExitCode:\t{}\n",
                         proc.name,
                         pid,
                         proc.parent_pid.unwrap_or(0),
                         proc.pgid,
                         proc.uid, proc.uid, proc.uid, proc.uid,
                         proc.gid, proc.gid, proc.gid, proc.gid,
+                        grp_str,
                         proc.nice,
                         proc.umask,
                         proc.state,
@@ -1176,11 +1185,33 @@ type         : rng\n"
                 )
             }
             ProcFsFile::NetRoute => {
-                alloc::format!(
-                    "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
-wlan0\t0001A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n\
-wlan0\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"
-                )
+                let mut out = alloc::string::String::from(
+                    "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n",
+                );
+                if let Some(ip) = crate::drivers::wifi::current_ip() {
+                    let pfx = crate::drivers::wifi::current_prefix_len().min(32);
+                    let mask_be: u32 = if pfx == 0 {
+                        0
+                    } else {
+                        !0u32 << (32 - pfx)
+                    };
+                    let ip_be = u32::from_be_bytes(ip);
+                    let net_be = ip_be & mask_be;
+                    let net_le = u32::from_le_bytes(net_be.to_be_bytes());
+                    let mask_le = u32::from_le_bytes(mask_be.to_be_bytes());
+                    out.push_str(&alloc::format!(
+                        "wlan0\t{:08X}\t00000000\t0001\t0\t0\t0\t{:08X}\t1500\t0\t0\n",
+                        net_le, mask_le
+                    ));
+                    if let Some(gw) = crate::drivers::wifi::current_gw() {
+                        let gw_le = u32::from_le_bytes(gw);
+                        out.push_str(&alloc::format!(
+                            "wlan0\t00000000\t{:08X}\t0003\t0\t0\t0\t00000000\t1500\t0\t0\n",
+                            gw_le
+                        ));
+                    }
+                }
+                out
             }
             ProcFsFile::LoadAvg => {
                 let pt = crate::scheduler::process::PROCESS_TABLE.lock();
@@ -1457,6 +1488,68 @@ ble0 16384 1 - Live 0x403aa000\n"
                 let s = core::str::from_utf8(buf).map_err(|_| KError::InvalidArgument)?;
                 if s.trim() == "clear" {
                     crate::coredump::clear()?;
+                    Ok(buf.len())
+                } else {
+                    Err(KError::InvalidArgument)
+                }
+            }
+            ProcFsFile::Sessions => {
+                let s = core::str::from_utf8(buf).map_err(|_| KError::InvalidArgument)?;
+                let line = s.trim();
+                let caller_sid = crate::scheduler::process::caller_session_id();
+                let (caller_uid, _) = crate::scheduler::process::caller_creds();
+                if line == "mesg y" {
+                    crate::session::set_session_mesg(caller_sid, true)?;
+                    Ok(buf.len())
+                } else if line == "mesg n" {
+                    crate::session::set_session_mesg(caller_sid, false)?;
+                    Ok(buf.len())
+                } else if let Some(msg) = line.strip_prefix("wall! ") {
+                    if caller_uid != 0 {
+                        return Err(KError::PermissionDenied);
+                    }
+                    let (sender, tty) = crate::session::get(caller_sid)
+                        .map(|c| {
+                            let u = c.user.clone().unwrap_or_else(|| alloc::string::String::from("root"));
+                            let t = match c.kind {
+                                crate::session::ChannelKind::Uart => alloc::string::String::from("console"),
+                                crate::session::ChannelKind::Ssh { pts_unit, .. } => alloc::format!("pts/{}", pts_unit),
+                            };
+                            (u, t)
+                        })
+                        .unwrap_or_else(|| (alloc::string::String::from("root"), alloc::string::String::from("console")));
+                    let _ = crate::session::broadcast_wall(&sender, &tty, msg, true);
+                    Ok(buf.len())
+                } else if let Some(msg) = line.strip_prefix("wall ") {
+                    let (sender, tty) = crate::session::get(caller_sid)
+                        .map(|c| {
+                            let u = c.user.clone().unwrap_or_else(|| {
+                                if caller_uid == 0 {
+                                    alloc::string::String::from("root")
+                                } else {
+                                    alloc::format!("uid{}", caller_uid)
+                                }
+                            });
+                            let t = match c.kind {
+                                crate::session::ChannelKind::Uart => alloc::string::String::from("console"),
+                                crate::session::ChannelKind::Ssh { pts_unit, .. } => alloc::format!("pts/{}", pts_unit),
+                            };
+                            (u, t)
+                        })
+                        .unwrap_or_else(|| (alloc::string::String::from("root"), alloc::string::String::from("console")));
+                    let _ = crate::session::broadcast_wall(&sender, &tty, msg, false);
+                    Ok(buf.len())
+                } else if let Some(id_str) = line.strip_prefix("terminate ") {
+                    let sid: u32 = id_str.trim().parse().map_err(|_| KError::InvalidArgument)?;
+                    crate::session::terminate_session_by_id(sid)?;
+                    Ok(buf.len())
+                } else if let Some(user_str) = line.strip_prefix("kill-user ") {
+                    let target_user = user_str.trim();
+                    if target_user.is_empty() {
+                        return Err(KError::InvalidArgument);
+                    }
+                    let target_uid = crate::drivers::passwd::lookup_credentials(target_user).map(|(u, _)| u);
+                    let _ = crate::session::terminate_user_sessions(target_user, target_uid)?;
                     Ok(buf.len())
                 } else {
                     Err(KError::InvalidArgument)

@@ -6,6 +6,7 @@ use crate::prelude::*;
 use alloc::collections::BTreeMap;
 
 pub type Pid = u32;
+pub const MAX_SUPP_GROUPS: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ProcessState {
@@ -47,6 +48,8 @@ pub struct Process {
     root_dir: String,
     pub uid: u16,
     pub gid: u16,
+    pub groups: [u16; MAX_SUPP_GROUPS],
+    pub ngroups: u8,
     pub umask: u16,
     pub nice: i8,
     pub session_id: u32,
@@ -242,6 +245,14 @@ pub fn register_process(
     // Not inherited from parent_ref: the caller states them, so an absent parent can
     // no longer mean root.
     let (uid, gid) = creds;
+    let (groups, ngroups) = match parent_ref {
+        Some(p) if p.uid == uid && p.gid == gid && p.ngroups > 0 => (p.groups, p.ngroups),
+        _ => {
+            let mut g = [0u16; MAX_SUPP_GROUPS];
+            g[0] = gid;
+            (g, 1u8)
+        }
+    };
     let umask = parent_ref.map(|p| p.umask).unwrap_or(0o022);
     let nice = parent_ref.map(|p| p.nice).unwrap_or(0);
     let session_id = parent_ref.map(|p| p.session_id).unwrap_or(0);
@@ -260,6 +271,8 @@ pub fn register_process(
         root_dir,
         uid,
         gid,
+        groups,
+        ngroups,
         umask,
         nice,
         session_id,
@@ -338,6 +351,96 @@ pub fn caller_creds() -> (u16, u16) {
             .unwrap_or((0, 0)),
         None => (0, 0),
     }
+}
+
+pub fn caller_in_group(target_gid: u16) -> bool {
+    match get_current_pid() {
+        Some(pid) => {
+            let pt = PROCESS_TABLE.lock();
+            match pt.table.get(&pid) {
+                Some(p) => {
+                    if p.gid == target_gid {
+                        return true;
+                    }
+                    let n = (p.ngroups as usize).min(MAX_SUPP_GROUPS);
+                    p.groups[..n].contains(&target_gid)
+                }
+                None => target_gid == 0,
+            }
+        }
+        None => target_gid == 0,
+    }
+}
+
+pub fn set_process_groups(pid: Pid, list: &[u16]) {
+    let mut pt = PROCESS_TABLE.lock();
+    if let Some(proc) = pt.table.get_mut(&pid) {
+        let mut out = [0u16; MAX_SUPP_GROUPS];
+        out[0] = proc.gid;
+        let mut count = 1usize;
+        for &g in list {
+            if count >= MAX_SUPP_GROUPS {
+                break;
+            }
+            if !out[..count].contains(&g) {
+                out[count] = g;
+                count += 1;
+            }
+        }
+        proc.groups = out;
+        proc.ngroups = count as u8;
+    }
+}
+
+pub fn get_process_affinity_mask(target_pid: Pid) -> KResult<u32> {
+    let resolved = if target_pid == 0 {
+        get_current_pid().ok_or(KError::NotFound)?
+    } else {
+        target_pid
+    };
+    let tid = PROCESS_TABLE
+        .lock()
+        .table
+        .get(&resolved)
+        .map(|p| p.main_task)
+        .ok_or(KError::NotFound)?;
+    let aff = super::get_task_affinity(tid).ok_or(KError::NotFound)?;
+    Ok(match aff {
+        Some(0) => 0x1,
+        Some(1) => 0x2,
+        _ => 0x3,
+    })
+}
+
+pub fn set_process_affinity_mask(target_pid: Pid, mask: u32) -> KResult<()> {
+    let aff = match mask & 0x3 {
+        0x1 => Some(0usize),
+        0x2 => Some(1usize),
+        0x3 => None,
+        _ => return Err(KError::InvalidArgument),
+    };
+    let caller_pid = get_current_pid();
+    let target = if target_pid == 0 {
+        caller_pid.ok_or(KError::NotFound)?
+    } else {
+        target_pid
+    };
+    let tid = {
+        let pt = PROCESS_TABLE.lock();
+        let caller_uid = caller_pid
+            .and_then(|cp| pt.table.get(&cp))
+            .map(|p| p.uid)
+            .unwrap_or(0);
+        let proc = pt.table.get(&target).ok_or(KError::NotFound)?;
+        if caller_uid != 0 && proc.uid != caller_uid {
+            return Err(KError::PermissionDenied);
+        }
+        if proc.slot.is_none() && proc.name == "net" && aff == Some(1) {
+            return Err(KError::PermissionDenied);
+        }
+        proc.main_task
+    };
+    super::set_task_affinity(tid, aff)
 }
 
 pub const fn nice_to_prio(nice: i8) -> u8 {
@@ -495,6 +598,9 @@ pub fn set_caller_creds(uid: u16, gid: u16) -> KResult<()> {
     }
     proc.uid = uid;
     proc.gid = gid;
+    proc.groups = [0u16; MAX_SUPP_GROUPS];
+    proc.groups[0] = gid;
+    proc.ngroups = 1;
     Ok(())
 }
 

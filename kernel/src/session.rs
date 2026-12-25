@@ -56,6 +56,12 @@ pub struct SessionChannel {
     // True when backed by a terminal (UART or SSH after `pty-req`); enables ONLCR.
     pty_allocated: AtomicBool,
 
+    // Terminal write permission toggle (`mesg y` / `mesg n`, default `true`).
+    mesg_enabled: AtomicBool,
+
+    // Owning UID of this terminal session (`0` for boot console).
+    owner_uid: AtomicU32,
+
     open: AtomicBool,
 }
 
@@ -70,6 +76,22 @@ impl SessionChannel {
 
     pub fn set_pty(&self, enabled: bool) {
         self.pty_allocated.store(enabled, Ordering::Release);
+    }
+
+    pub fn mesg_enabled(&self) -> bool {
+        self.mesg_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn set_mesg(&self, enabled: bool) {
+        self.mesg_enabled.store(enabled, Ordering::Release);
+    }
+
+    pub fn owner_uid(&self) -> u16 {
+        (self.owner_uid.load(Ordering::Acquire) & 0xFFFF) as u16
+    }
+
+    pub fn set_owner_uid(&self, uid: u16) {
+        self.owner_uid.store(uid as u32, Ordering::Release);
     }
 
     pub fn close(&self) {
@@ -336,6 +358,8 @@ pub fn create(kind: ChannelKind, user: Option<String>) -> Arc<SessionChannel> {
         exec_cmd: Mutex::new(None),
         interactive_shell: AtomicBool::new(false),
         pty_allocated: AtomicBool::new(is_pty),
+        mesg_enabled: AtomicBool::new(true),
+        owner_uid: AtomicU32::new(0),
         open: AtomicBool::new(true),
     });
     map.insert(id, chan.clone());
@@ -431,6 +455,143 @@ pub fn list_sessions() -> Vec<(SessionId, String, String, bool)> {
     out
 }
 
+pub fn list_pts_units() -> Vec<u32> {
+    let map = SESSIONS.lock();
+    let mut out = Vec::new();
+    for chan in map.values() {
+        if chan.is_open() && chan.has_pty() {
+            if let ChannelKind::Ssh { pts_unit, .. } = chan.kind {
+                if !out.contains(&pts_unit) {
+                    out.push(pts_unit);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+pub fn get_pts_channel(unit: u32) -> Option<Arc<SessionChannel>> {
+    let map = SESSIONS.lock();
+    for chan in map.values() {
+        if chan.is_open() && chan.has_pty() {
+            if let ChannelKind::Ssh { pts_unit, .. } = chan.kind {
+                if pts_unit == unit {
+                    return Some(chan.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn set_session_mesg(id: SessionId, enabled: bool) -> KResult<()> {
+    let chan = get(id).ok_or(KError::NotFound)?;
+    let (caller_uid, _) = crate::scheduler::process::caller_creds();
+    if caller_uid != 0 && caller_uid != chan.owner_uid() && crate::scheduler::process::caller_session_id() != id {
+        return Err(KError::PermissionDenied);
+    }
+    chan.set_mesg(enabled);
+    Ok(())
+}
+
+pub fn get_session_mesg(id: SessionId) -> Option<bool> {
+    get(id).map(|c| c.mesg_enabled())
+}
+
+pub fn broadcast_wall(sender: &str, sender_tty: &str, msg: &str, ignore_mesg: bool) -> usize {
+    let targets: Vec<Arc<SessionChannel>> = {
+        let map = SESSIONS.lock();
+        map.values()
+            .filter(|c| c.is_open() && c.has_pty() && (ignore_mesg || c.mesg_enabled()))
+            .cloned()
+            .collect()
+    };
+    let clean = msg.trim();
+    if clean.is_empty() {
+        return 0;
+    }
+    let banner = alloc::format!(
+        "\nBroadcast message from {} ({}):\n{}\n",
+        sender, sender_tty, clean
+    );
+    let mut delivered = 0usize;
+    for chan in targets {
+        if chan.write(banner.as_bytes()).is_ok() {
+            delivered += 1;
+        }
+    }
+    delivered
+}
+
+pub fn terminate_session_by_id(id: SessionId) -> KResult<()> {
+    let (caller_uid, _) = crate::scheduler::process::caller_creds();
+    let chan = get(id).ok_or(KError::NotFound)?;
+    if caller_uid != 0 && caller_uid != chan.owner_uid() {
+        return Err(KError::PermissionDenied);
+    }
+    if id != UART_SESSION {
+        destroy(id);
+    }
+    let mut pt = crate::scheduler::process::PROCESS_TABLE.lock();
+    let mut matched = false;
+    for proc in pt.table.values_mut() {
+        if proc.session_id == id && proc.pid != 1 {
+            proc.pending_signals |= 1 << 9;
+            crate::scheduler::unblock_task(proc.main_task);
+            matched = true;
+        }
+    }
+    if matched {
+        crate::scheduler::set_need_resched();
+    }
+    Ok(())
+}
+
+pub fn terminate_user_sessions(target_user: &str, target_uid: Option<u16>) -> KResult<usize> {
+    let (caller_uid, _) = crate::scheduler::process::caller_creds();
+    if caller_uid != 0 {
+        match target_uid {
+            Some(u) if u == caller_uid => {}
+            _ => return Err(KError::PermissionDenied),
+        }
+    }
+    let sids: Vec<SessionId> = {
+        let map = SESSIONS.lock();
+        map.iter()
+            .filter_map(|(&id, c)| {
+                if id != UART_SESSION && c.user.as_deref() == Some(target_user) {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    let count = sids.len();
+    for &sid in &sids {
+        destroy(sid);
+    }
+    let mut pt = crate::scheduler::process::PROCESS_TABLE.lock();
+    let mut matched = false;
+    for proc in pt.table.values_mut() {
+        if proc.pid == 1 {
+            continue;
+        }
+        let by_sid = sids.contains(&proc.session_id);
+        let by_uid = target_uid.map(|u| u != 0 && proc.uid == u).unwrap_or(false);
+        if by_sid || by_uid {
+            proc.pending_signals |= 1 << 9;
+            crate::scheduler::unblock_task(proc.main_task);
+            matched = true;
+        }
+    }
+    if matched {
+        crate::scheduler::set_need_resched();
+    }
+    Ok(count)
+}
+
 /// A session's console as a VFS inode.
 ///
 /// It holds the `Arc<SessionChannel>` directly rather than a `SessionId`, so
@@ -470,6 +631,19 @@ impl Inode for SessionConsole {
                     Some(alloc::format!("pipe:[ssh-{}]", self.chan.id))
                 }
             }
+        }
+    }
+
+    fn meta(&self) -> crate::vfs::inode::StatMeta {
+        crate::vfs::inode::StatMeta {
+            ino: 500 + self.chan.id as u64,
+            size: 0,
+            mode: if self.chan.mesg_enabled() { 0o0620 } else { 0o0600 },
+            kind: crate::vfs::inode::kind_code(self.kind()),
+            nlink: 1,
+            uid: self.chan.owner_uid(),
+            gid: 5,
+            mtime: 0,
         }
     }
 

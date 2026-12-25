@@ -40,15 +40,15 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     while i < argc {
         let a = unsafe { arg(argv, i) };
         if a == "-h" || a == "--help" {
-            println!("Usage: coredumpctl [-r] [-1] [list | info [PID|SEQ] | clean]");
+            println!("Usage: coredumpctl [-r] [-1] [list | info [PID|SEQ] | clear | clean]");
             println!("Inspect or clear hardware crash records persisted in the NOR flash coredump partition");
             return 0;
         } else if a == "-r" || a == "--reverse" {
             reverse = true;
         } else if a == "-1" {
             last_only = true;
-        } else if a == "list" || a == "info" || a == "clean" {
-            mode = a;
+        } else if a == "list" || a == "info" || a == "clean" || a == "clear" {
+            mode = if a == "clear" { "clean" } else { a };
         } else if !a.starts_with('-') {
             filter = Some(a);
         }

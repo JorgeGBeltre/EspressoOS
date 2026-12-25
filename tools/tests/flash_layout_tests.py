@@ -20,6 +20,7 @@ Run:  python tools/tests/flash_layout_tests.py   (or via run_all.py)
 
 import os
 import re
+import tempfile
 import unittest
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -65,6 +66,40 @@ LAYOUTS = {"16mb": ("partitions.csv", 16), "8mb": ("partitions-8mb.csv", 8)}
 # Rust constant prefix -> CSV partition name
 MAP = {"NVS": "nvs", "OTADATA": "otadata", "FACTORY": "factory",
        "OTA0": "ota_0", "FS": "fs", "COREDUMP": "coredump"}
+PRUNE_DIRS = {"deps", "incremental", ".fingerprint", "examples", "doc"}
+
+
+def registered_apps():
+    build_rs = read("kernel/build.rs")
+    m = re.search(r"const APPS: &\[&str\] = &\[(.*?)\];", build_rs, re.S)
+    assert m is not None, "const APPS not found in kernel/build.rs"
+    return re.findall(r'"([^"]+)"', m.group(1))
+
+
+def discover_userland_img_dirs(target_root):
+    """Locate built `out/userland_img` directories across all Cargo layouts.
+
+    Checks `userland_img_dir.txt` emitted by `kernel/build.rs` first (handles
+    external `OUT_DIR` / custom `build-dir`), then walks `target_root` across
+    both Cargo <=1.90 (`build/<pkg>-<hash>/out/userland_img`) and Cargo 1.91+
+    (`build/<pkg>/<hash>/out/userland_img` or `target/host/...`) layouts.
+    """
+    found = []
+    if target_root and os.path.isdir(target_root):
+        hint_file = os.path.join(target_root, "userland_img_dir.txt")
+        if os.path.isfile(hint_file):
+            with open(hint_file, encoding="utf-8") as fh:
+                hinted = fh.read().strip()
+            if hinted and os.path.isdir(hinted):
+                found.append(hinted)
+        for dirpath, dirnames, _filenames in os.walk(target_root):
+            dirnames[:] = [d for d in dirnames if d not in PRUNE_DIRS]
+            if "userland_img" in dirnames:
+                candidate = os.path.join(dirpath, "userland_img")
+                if os.path.isdir(candidate) and candidate not in found:
+                    found.append(candidate)
+                dirnames.remove("userland_img")
+    return found
 
 
 class FlashLayoutTests(unittest.TestCase):
@@ -158,6 +193,80 @@ class FlashLayoutTests(unittest.TestCase):
                 min_headroom[key],
                 f"{key}: factory headroom ({limit - n} B) below safety threshold ({min_headroom[key]} B)",
             )
+
+    @unittest.skipUnless(
+        os.environ.get("ESPRESSO_USERLAND_IMG_DIR")
+        or os.environ.get("ESPRESSO_REQUIRE_USERLAND_IMG")
+        or os.environ.get("ESPRESSO_APP_BIN"),
+        "ESPRESSO_USERLAND_IMG_DIR / ESPRESSO_APP_BIN not set",
+    )
+    def test_userland_fits_8mb_espfs_active_half(self):
+        apps = registered_apps()
+        self.assertGreaterEqual(len(apps), 238)
+
+        img_dir = os.environ.get("ESPRESSO_USERLAND_IMG_DIR")
+        if not img_dir:
+            target_root = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+            require_img = bool(os.environ.get("ESPRESSO_REQUIRE_USERLAND_IMG"))
+            if not require_img and not os.path.isdir(target_root):
+                self.skipTest("Cargo target directory absent (prebuilt release-artifact packaging mode)")
+            candidates = [
+                c
+                for c in discover_userland_img_dirs(target_root)
+                if all(os.path.isfile(os.path.join(c, name)) for name in apps)
+            ]
+            self.assertTrue(
+                candidates,
+                f"Could not locate complete built userland_img directory under {target_root}",
+            )
+            img_dir = max(candidates, key=os.path.getmtime)
+
+        files = [os.path.join(img_dir, name) for name in apps]
+        for p in files:
+            self.assertTrue(os.path.isfile(p), f"Missing compacted userland image: {p}")
+
+        payload_bytes = sum(os.path.getsize(p) for p in files)
+        # Account for EspFs MkFile + WriteExtent log headers (~48 B/file) + /etc & /var/log seed (~28 KB)
+        estimated_espfs_used = payload_bytes + len(files) * 48 + 28 * 1024
+        rs8 = self.rust["8mb"]
+        active_half_8mb = (((rs8["FS_SIZE"] // SECTOR) - 2) // 2) * SECTOR
+        min_free_espfs = 64 * 1024
+
+        self.assertLessEqual(
+            estimated_espfs_used + min_free_espfs,
+            active_half_8mb,
+            f"8mb EspFs active half overflow: estimated {estimated_espfs_used} B used out of "
+            f"{active_half_8mb} B (< {min_free_espfs} B free user space)",
+        )
+
+    def test_discover_userland_img_supports_legacy_and_two_level_cargo_layouts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = os.path.join(
+                tmp, "xtensa-esp32s3-none-elf", "release", "build",
+                "espressoos-kernel-1a2b3c4d", "out", "userland_img",
+            )
+            two_level = os.path.join(
+                tmp, "xtensa-esp32s3-none-elf", "release", "build",
+                "espressoos-kernel", "9f8e7d6c", "out", "userland_img",
+            )
+            host_build = os.path.join(
+                tmp, "release", "build", "espressoos-kernel", "55aa66bb", "out", "userland_img",
+            )
+            pruned = os.path.join(tmp, "release", "deps", "userland_img")
+            for p in (legacy, two_level, host_build, pruned):
+                os.makedirs(p, exist_ok=True)
+
+            found = set(discover_userland_img_dirs(tmp))
+            self.assertEqual(found, {legacy, two_level, host_build})
+
+            ext_dir = os.path.join(tmp, "external_build_dir", "out", "userland_img")
+            os.makedirs(ext_dir, exist_ok=True)
+            troot_only_hint = os.path.join(tmp, "hint_target")
+            os.makedirs(troot_only_hint, exist_ok=True)
+            with open(os.path.join(troot_only_hint, "userland_img_dir.txt"), "w", encoding="utf-8") as fh:
+                fh.write(ext_dir)
+            self.assertEqual(discover_userland_img_dirs(troot_only_hint), [ext_dir])
+            self.assertEqual(discover_userland_img_dirs(os.path.join(tmp, "nonexistent")), [])
 
 
 if __name__ == "__main__":

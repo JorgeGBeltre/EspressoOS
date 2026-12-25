@@ -142,7 +142,8 @@ fn list(path: &str, long: bool, show_all: bool) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
-    let mut long = false;
+    let prog = unsafe { arg(argv, 0) };
+    let mut long = prog == "vdir" || prog.ends_with("/vdir");
     let mut show_all = false;
     let mut paths = [""; 12];
     let mut pcount = 0usize;

@@ -4,6 +4,9 @@ use crate::prelude::*;
 use smoltcp::iface::SocketHandle;
 
 pub const SO_RCVTIMEO: u32 = 0x1006;
+pub const IP_TTL: u32 = 0x1007;
+pub const ICMP_GET_LAST_PEER: u32 = 0x1008;
+pub const ICMP_BIND_UDP: u32 = 0x1009;
 pub const FIONBIO: u32 = 0x5421;
 
 pub struct SocketInode {
@@ -14,6 +17,7 @@ pub struct SocketInode {
     pub local_port: KMutex<Option<u16>>,
     pub recv_timeout_ms: core::sync::atomic::AtomicU32,
     pub non_blocking: core::sync::atomic::AtomicBool,
+    pub last_peer_ipv4: core::sync::atomic::AtomicU32,
 }
 
 impl Inode for SocketInode {
@@ -46,6 +50,63 @@ impl Inode for SocketInode {
         match cmd {
             SO_RCVTIMEO => {
                 self.recv_timeout_ms.store(arg as u32, core::sync::atomic::Ordering::Relaxed);
+                Ok(0)
+            }
+            IP_TTL => {
+                if arg == 0 || arg > 255 {
+                    return Err(KError::InvalidArgument);
+                }
+                let ttl = Some(arg as u8);
+                let handle = *self.handle.lock();
+                let mut guard = crate::drivers::wifi::NET_SOCKETS.lock();
+                let sockets = guard.as_mut().ok_or(KError::IoError)?;
+                if self.is_icmp {
+                    sockets.get_mut::<smoltcp::socket::icmp::Socket>(handle).set_hop_limit(ttl);
+                } else if self.is_udp {
+                    sockets.get_mut::<smoltcp::socket::udp::Socket>(handle).set_hop_limit(ttl);
+                } else {
+                    sockets.get_mut::<smoltcp::socket::tcp::Socket>(handle).set_hop_limit(ttl);
+                }
+                Ok(0)
+            }
+            ICMP_GET_LAST_PEER => {
+                crate::syscall::handler::validate_user(arg, 4)?;
+                let raw = self.last_peer_ipv4.load(core::sync::atomic::Ordering::Acquire);
+                if raw == 0 {
+                    return Ok(0);
+                }
+                let bytes = raw.to_be_bytes();
+                unsafe {
+                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), arg as *mut u8, 4);
+                }
+                Ok(1)
+            }
+            ICMP_BIND_UDP => {
+                if !self.is_icmp {
+                    return Err(KError::InvalidArgument);
+                }
+                let port = (arg & 0xFFFF) as u16;
+                if port == 0 {
+                    return Err(KError::InvalidArgument);
+                }
+                let mut handle_guard = self.handle.lock();
+                let mut guard = crate::drivers::wifi::NET_SOCKETS.lock();
+                let sockets = guard.as_mut().ok_or(KError::IoError)?;
+                let rx_meta = alloc::vec![smoltcp::socket::icmp::PacketMetadata::EMPTY; 8];
+                let rx_data = alloc::vec![0; 2048];
+                let tx_meta = alloc::vec![smoltcp::socket::icmp::PacketMetadata::EMPTY; 8];
+                let tx_data = alloc::vec![0; 2048];
+                let rx_buf = smoltcp::socket::icmp::PacketBuffer::new(rx_meta, rx_data);
+                let tx_buf = smoltcp::socket::icmp::PacketBuffer::new(tx_meta, tx_data);
+                let mut new_sock = smoltcp::socket::icmp::Socket::new(rx_buf, tx_buf);
+                new_sock
+                    .bind(smoltcp::socket::icmp::Endpoint::Udp(
+                        smoltcp::wire::IpListenEndpoint::from(port),
+                    ))
+                    .map_err(|_| KError::InvalidArgument)?;
+                let old_handle = *handle_guard;
+                sockets.remove(old_handle);
+                *handle_guard = sockets.add(new_sock);
                 Ok(0)
             }
             FIONBIO => {
@@ -134,6 +195,7 @@ impl Inode for SocketInode {
             local_port: KMutex::new(Some(local_port)),
             recv_timeout_ms: core::sync::atomic::AtomicU32::new(0),
             non_blocking: core::sync::atomic::AtomicBool::new(false),
+            last_peer_ipv4: core::sync::atomic::AtomicU32::new(0),
         });
         Ok(accepted_inode)
     }
@@ -148,14 +210,24 @@ impl Inode for SocketInode {
             if self.is_icmp {
                 let sock = sockets.get_mut::<smoltcp::socket::icmp::Socket>(handle);
                 if sock.can_recv() {
-                    if let Ok((n, _remote_ip)) = sock.recv_slice(buf) {
+                    if let Ok((n, remote_ip)) = sock.recv_slice(buf) {
+                        let smoltcp::wire::IpAddress::Ipv4(ipv4) = remote_ip;
+                        self.last_peer_ipv4.store(
+                            u32::from_be_bytes(ipv4.octets()),
+                            core::sync::atomic::Ordering::Release,
+                        );
                         return Ok(n);
                     }
                 }
             } else if self.is_udp {
                 let sock = sockets.get_mut::<smoltcp::socket::udp::Socket>(handle);
                 if sock.can_recv() {
-                    if let Ok((n, _remote_ep)) = sock.recv_slice(buf) {
+                    if let Ok((n, remote_ep)) = sock.recv_slice(buf) {
+                        let smoltcp::wire::IpAddress::Ipv4(ipv4) = remote_ep.endpoint.addr;
+                        self.last_peer_ipv4.store(
+                            u32::from_be_bytes(ipv4.octets()),
+                            core::sync::atomic::Ordering::Release,
+                        );
                         return Ok(n);
                     }
                 }

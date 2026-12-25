@@ -873,6 +873,16 @@ impl Connection {
     fn close_channel_from_shell(&mut self) -> KResult<()> {
         if let Some(ch) = self.channel.as_ref() {
             let remote_id = ch.remote_id;
+            if let Some(status) = ch.shell_exit_status() {
+                // RFC 4254 §6.10. OpenSSH reports 255 if no status arrives before CLOSE.
+                let mut request = Writer::new();
+                request.put_u8(proto::SSH_MSG_CHANNEL_REQUEST)
+                    .put_u32(remote_id)
+                    .put_string(b"exit-status")
+                    .put_bool(false)
+                    .put_u32(status);
+                self.send_packet(request.as_slice())?;
+            }
             let mut w = Writer::new();
             w.put_u8(proto::SSH_MSG_CHANNEL_EOF).put_u32(remote_id);
             let eof = w.into_bytes();

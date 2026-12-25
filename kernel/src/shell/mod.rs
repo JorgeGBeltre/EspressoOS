@@ -14,16 +14,25 @@ const MAX_LINE: usize = 256;
 
 pub(crate) const MAX_LINE_LEN: usize = MAX_LINE;
 
-/// Runs a userland program (e.g. "sh") with an optional user context (--user <username>
-/// when launching the standard shell). Returns the program exit code (negative on error).
-pub fn run_userland(program: &str, user: Option<&str>) -> i32 {
+/// Runs a userland program (e.g. "sh") with an optional user context (`--user <username>`
+/// when launching the standard shell). Returns `Ok(wait_status)` if the child process ran,
+/// or `Err(126 | 127)` if loading/spawning failed before execution.
+pub fn try_run_userland(program: &str, user: Option<&str>) -> Result<i32, i32> {
     let accepts_user_flag = program == "sh"
         || program.ends_with("/sh")
         || program == "bash"
         || program.ends_with("/bash");
     match user {
-        Some(u) if accepts_user_flag => commands::run_program(program, &["--user", u]),
-        _ => commands::run_program(program, &[]),
+        Some(u) if accepts_user_flag => commands::try_run_program(program, &["--user", u]),
+        _ => commands::try_run_program(program, &[]),
+    }
+}
+
+/// Runs a userland program (e.g. "sh") with an optional user context (--user <username>
+/// when launching the standard shell). Returns the program exit code (negative on signal).
+pub fn run_userland(program: &str, user: Option<&str>) -> i32 {
+    match try_run_userland(program, user) {
+        Ok(code) | Err(code) => code,
     }
 }
 

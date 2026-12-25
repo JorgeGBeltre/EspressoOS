@@ -336,7 +336,7 @@ The system integrates identity management and user authentication for the SSH se
   - **Bounded RX Buffer**: Socket ingress is strictly bounded (`MAX_RX_BUFFER_SIZE = 8192`), preventing memory exhaustion and denial-of-service (OOM) attacks against the kernel heap.
   - **Auth Timeout**: Non-authenticated sessions terminate after 60 seconds of inactivity.
   - **Idle Timeout**: Interactive sessions terminate after 300 seconds (5 minutes) of silence.
-  - **TCP FIN/RST Teardown**: Sockets in `CloseWait` or abruptly closed by the client are immediately torn down, freeing the session shell and channel.
+  - **TCP teardown**: A closing socket no longer starts a new SSH session. A two-second TCP teardown deadline bounds lingering `FIN`/`CLOSING` states so a missing final ACK cannot block the only listener indefinitely. To test five consecutive logins, run `python tools/tests/ssh_reconnect.py board` with a configured SSH host alias.
 
 #### Boot Warnings & Credentials Reset
 - **Kernel Boot Behavior** (`kernel/src/main.rs`):

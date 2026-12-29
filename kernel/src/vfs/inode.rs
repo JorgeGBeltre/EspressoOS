@@ -119,6 +119,10 @@ pub trait Inode: Send + Sync {
         Err(KError::NotSupported)
     }
 
+    fn connect(&self, _endpoint: smoltcp::wire::IpEndpoint) -> KResult<()> {
+        Err(KError::NotSupported)
+    }
+
     fn read_at(&self, off: u64, buf: &mut [u8]) -> KResult<usize>;
 
     fn write_at(&self, off: u64, buf: &[u8]) -> KResult<usize>;

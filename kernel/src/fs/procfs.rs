@@ -1177,11 +1177,14 @@ type         : rng\n"
                 )
             }
             ProcFsFile::NetDev => {
+                let (lo_rb, lo_rp, lo_tb, lo_tp, wl_rb, wl_rp, wl_tb, wl_tp) =
+                    crate::drivers::wifi::net_dev_counters();
                 alloc::format!(
                     "Inter-|   Receive                                                |  Transmit\n\
  face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n\
-    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n\
- wlan0: 1048576    4096    0    0    0     0          0         0  1048576    4096    0    0    0     0       0          0\n"
+    lo: {:7} {:7}    0    0    0     0          0         0 {:8} {:7}    0    0    0     0       0          0\n\
+ wlan0: {:7} {:7}    0    0    0     0          0         0 {:8} {:7}    0    0    0     0       0          0\n",
+                    lo_rb, lo_rp, lo_tb, lo_tp, wl_rb, wl_rp, wl_tb, wl_tp
                 )
             }
             ProcFsFile::NetRoute => {

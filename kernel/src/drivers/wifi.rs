@@ -1,6 +1,6 @@
 #![allow(dead_code, unused_imports)]
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering};
 
 use esp_println::println;
 
@@ -55,16 +55,307 @@ pub const OTA_PORT: u16 = 3300;
 const OTA_RX_SIZE: usize = 8192;
 const OTA_TX_SIZE: usize = 1024;
 
+pub const CONNECT_PENDING: u8 = 0;
+pub const CONNECT_STARTED: u8 = 1;
+pub const CONNECT_FAILED: u8 = 2;
+
+const MAX_CLOSING_TCP_SOCKETS: usize = 8;
+const TCP_CLOSE_LINGER_MS: u64 = 3_000;
+const MAX_LOOPBACK_QUEUE: usize = 32;
+
 pub enum NetCmd {
     Connect {
         handle: smoltcp::iface::SocketHandle,
         ip: [u8; 4],
         port: u16,
+        status: Arc<AtomicU8>,
     },
+}
+
+impl NetCmd {
+    pub fn handle(&self) -> smoltcp::iface::SocketHandle {
+        match self {
+            NetCmd::Connect { handle, .. } => *handle,
+        }
+    }
 }
 
 pub static NET_SOCKETS: Mutex<Option<SocketSet<'static>>> = Mutex::new(None);
 pub static NET_CMD_QUEUE: Mutex<Vec<NetCmd>> = Mutex::new(Vec::new());
+pub static CLOSING_TCP_SOCKETS: Mutex<Vec<(smoltcp::iface::SocketHandle, u64)>> =
+    Mutex::new(Vec::new());
+
+static EPHEMERAL_PORT_SEQ: AtomicU16 = AtomicU16::new(0);
+
+static LO_RX_PKTS: AtomicU32 = AtomicU32::new(0);
+static LO_RX_BYTES: AtomicU32 = AtomicU32::new(0);
+static LO_TX_PKTS: AtomicU32 = AtomicU32::new(0);
+static LO_TX_BYTES: AtomicU32 = AtomicU32::new(0);
+static WLAN_RX_PKTS: AtomicU32 = AtomicU32::new(0);
+static WLAN_RX_BYTES: AtomicU32 = AtomicU32::new(0);
+static WLAN_TX_PKTS: AtomicU32 = AtomicU32::new(0);
+static WLAN_TX_BYTES: AtomicU32 = AtomicU32::new(0);
+
+pub fn record_loopback_packet(bytes: usize) {
+    let b = bytes as u32;
+    LO_TX_PKTS.fetch_add(1, Ordering::Relaxed);
+    LO_TX_BYTES.fetch_add(b, Ordering::Relaxed);
+    LO_RX_PKTS.fetch_add(1, Ordering::Relaxed);
+    LO_RX_BYTES.fetch_add(b, Ordering::Relaxed);
+}
+
+fn record_wlan_rx(bytes: usize) {
+    WLAN_RX_PKTS.fetch_add(1, Ordering::Relaxed);
+    WLAN_RX_BYTES.fetch_add(bytes as u32, Ordering::Relaxed);
+}
+
+fn record_wlan_tx(bytes: usize) {
+    WLAN_TX_PKTS.fetch_add(1, Ordering::Relaxed);
+    WLAN_TX_BYTES.fetch_add(bytes as u32, Ordering::Relaxed);
+}
+
+pub fn net_dev_counters() -> (u32, u32, u32, u32, u32, u32, u32, u32) {
+    (
+        LO_RX_BYTES.load(Ordering::Relaxed),
+        LO_RX_PKTS.load(Ordering::Relaxed),
+        LO_TX_BYTES.load(Ordering::Relaxed),
+        LO_TX_PKTS.load(Ordering::Relaxed),
+        WLAN_RX_BYTES.load(Ordering::Relaxed),
+        WLAN_RX_PKTS.load(Ordering::Relaxed),
+        WLAN_TX_BYTES.load(Ordering::Relaxed),
+        WLAN_TX_PKTS.load(Ordering::Relaxed),
+    )
+}
+
+/// Purges any pending `NetCmd` entries targeting `handle`.
+/// Callers that also mutate `NET_SOCKETS` MUST hold `NET_SOCKETS` first.
+pub fn purge_net_cmds_for_handle(handle: smoltcp::iface::SocketHandle) {
+    NET_CMD_QUEUE.lock().retain(|cmd| cmd.handle() != handle);
+}
+
+/// Registers an active TCP socket for graceful TX + FIN drain by `net_task`
+/// instead of removing it immediately before `iface.poll()` transmits queued bytes.
+/// Must be called while `NET_SOCKETS` is held.
+pub fn defer_tcp_close(
+    sockets: &mut SocketSet<'static>,
+    handle: smoltcp::iface::SocketHandle,
+) {
+    let mut closing = CLOSING_TCP_SOCKETS.lock();
+    if closing.iter().any(|(h, _)| *h == handle) {
+        return;
+    }
+    while closing.len() >= MAX_CLOSING_TCP_SOCKETS {
+        let (old_h, _) = closing.remove(0);
+        if sockets
+            .iter()
+            .any(|(h, s)| h == old_h && matches!(s, smoltcp::socket::Socket::Tcp(_)))
+        {
+            sockets.get_mut::<tcp::Socket>(old_h).abort();
+            sockets.remove(old_h);
+        }
+    }
+    closing.push((handle, uptime_ms().saturating_add(TCP_CLOSE_LINGER_MS)));
+}
+
+fn next_ephemeral_candidate() -> u16 {
+    let seq = EPHEMERAL_PORT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mix = seq.wrapping_add((uptime_ms() as u16).wrapping_mul(251));
+    49152 + (mix % 16384)
+}
+
+pub fn alloc_ephemeral_udp_port(sockets: &SocketSet<'static>) -> u16 {
+    for _ in 0..1024 {
+        let candidate = next_ephemeral_candidate();
+        let in_use = sockets.iter().any(|(_, s)| match s {
+            smoltcp::socket::Socket::Udp(u) => u.endpoint().port == candidate,
+            _ => false,
+        });
+        if !in_use {
+            return candidate;
+        }
+    }
+    next_ephemeral_candidate()
+}
+
+fn alloc_ephemeral_tcp_port(sockets: &SocketSet<'static>) -> u16 {
+    for _ in 0..1024 {
+        let candidate = next_ephemeral_candidate();
+        let in_use = sockets.iter().any(|(_, s)| match s {
+            smoltcp::socket::Socket::Tcp(t) => t
+                .local_endpoint()
+                .map(|ep| ep.port == candidate)
+                .unwrap_or(false),
+            _ => false,
+        });
+        if !in_use {
+            return candidate;
+        }
+    }
+    next_ephemeral_candidate()
+}
+
+fn is_loopback_ethernet_frame(frame: &[u8], own_mac: &[u8; 6], own_ip: Option<[u8; 4]>) -> bool {
+    if frame.len() < 14 {
+        return false;
+    }
+    if &frame[0..6] == own_mac {
+        return true;
+    }
+    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    if ethertype == 0x0806 && frame.len() >= 42 {
+        let target_ip = [frame[38], frame[39], frame[40], frame[41]];
+        if target_ip[0] == 127 {
+            return true;
+        }
+        if Some(target_ip) == own_ip {
+            return true;
+        }
+    }
+    false
+}
+
+struct LoopbackState {
+    own_mac: [u8; 6],
+    loop_q: alloc::collections::VecDeque<Vec<u8>>,
+    tx_scratch: Box<[u8; 1600]>,
+}
+
+struct LoopbackWifiDevice {
+    inner: WifiDevice<'static, WifiStaDevice>,
+    state: LoopbackState,
+}
+
+impl LoopbackWifiDevice {
+    fn new(inner: WifiDevice<'static, WifiStaDevice>, own_mac: [u8; 6]) -> Self {
+        Self {
+            inner,
+            state: LoopbackState {
+                own_mac,
+                loop_q: alloc::collections::VecDeque::new(),
+                tx_scratch: Box::new([0u8; 1600]),
+            },
+        }
+    }
+
+    fn has_loopback_pending(&self) -> bool {
+        !self.state.loop_q.is_empty()
+    }
+}
+
+enum HybridRxToken<'a> {
+    Loop(Vec<u8>),
+    Radio(<WifiDevice<'static, WifiStaDevice> as smoltcp::phy::Device>::RxToken<'a>),
+}
+
+impl<'a> smoltcp::phy::RxToken for HybridRxToken<'a> {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        match self {
+            HybridRxToken::Loop(frame) => f(&frame),
+            HybridRxToken::Radio(rx) => rx.consume(|frame| {
+                record_wlan_rx(frame.len());
+                f(frame)
+            }),
+        }
+    }
+}
+
+struct HybridTxToken<'a> {
+    inner_tx: Option<<WifiDevice<'static, WifiStaDevice> as smoltcp::phy::Device>::TxToken<'a>>,
+    inner_dev: Option<&'a mut WifiDevice<'static, WifiStaDevice>>,
+    state: &'a mut LoopbackState,
+    timestamp: Instant,
+}
+
+impl<'a> smoltcp::phy::TxToken for HybridTxToken<'a> {
+    fn consume<R, F>(mut self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let own_ip = current_ip();
+        if len <= self.state.tx_scratch.len() {
+            let res = f(&mut self.state.tx_scratch[..len]);
+            let slice = &self.state.tx_scratch[..len];
+            if is_loopback_ethernet_frame(slice, &self.state.own_mac, own_ip) {
+                if self.state.loop_q.len() < MAX_LOOPBACK_QUEUE {
+                    self.state.loop_q.push_back(slice.to_vec());
+                    record_loopback_packet(len);
+                }
+            } else if let Some(tx) = self.inner_tx.take() {
+                record_wlan_tx(len);
+                tx.consume(len, |out| out.copy_from_slice(slice));
+            } else if let Some(dev) = self.inner_dev.take() {
+                if let Some(tx) = smoltcp::phy::Device::transmit(dev, self.timestamp) {
+                    record_wlan_tx(len);
+                    tx.consume(len, |out| out.copy_from_slice(slice));
+                }
+            }
+            res
+        } else {
+            let mut large = alloc::vec![0u8; len];
+            let res = f(&mut large);
+            if is_loopback_ethernet_frame(&large, &self.state.own_mac, own_ip) {
+                if self.state.loop_q.len() < MAX_LOOPBACK_QUEUE {
+                    record_loopback_packet(len);
+                    self.state.loop_q.push_back(large);
+                }
+            } else if let Some(tx) = self.inner_tx.take() {
+                record_wlan_tx(len);
+                tx.consume(len, |out| out.copy_from_slice(&large));
+            } else if let Some(dev) = self.inner_dev.take() {
+                if let Some(tx) = smoltcp::phy::Device::transmit(dev, self.timestamp) {
+                    record_wlan_tx(len);
+                    tx.consume(len, |out| out.copy_from_slice(&large));
+                }
+            }
+            res
+        }
+    }
+}
+
+impl smoltcp::phy::Device for LoopbackWifiDevice {
+    type RxToken<'a> = HybridRxToken<'a>;
+    type TxToken<'a> = HybridTxToken<'a>;
+
+    fn receive(&mut self, timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        if let Some(frame) = self.state.loop_q.pop_front() {
+            return Some((
+                HybridRxToken::Loop(frame),
+                HybridTxToken {
+                    inner_tx: None,
+                    inner_dev: Some(&mut self.inner),
+                    state: &mut self.state,
+                    timestamp,
+                },
+            ));
+        }
+        let (rx, tx) = self.inner.receive(timestamp)?;
+        Some((
+            HybridRxToken::Radio(rx),
+            HybridTxToken {
+                inner_tx: Some(tx),
+                inner_dev: None,
+                state: &mut self.state,
+                timestamp,
+            },
+        ))
+    }
+
+    fn transmit(&mut self, timestamp: Instant) -> Option<Self::TxToken<'_>> {
+        Some(HybridTxToken {
+            inner_tx: None,
+            inner_dev: Some(&mut self.inner),
+            state: &mut self.state,
+            timestamp,
+        })
+    }
+
+    fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
+        self.inner.capabilities()
+    }
+}
 
 pub enum WifiCmd {
     Scan,
@@ -490,7 +781,7 @@ pub fn net_task(_arg: usize) {
 
     crate::drivers::ble::init(periph.bt, init);
 
-    let (mut device, mut controller): (
+    let (device, mut controller): (
         WifiDevice<'static, WifiStaDevice>,
         WifiController<'static>,
     ) = match wifi::new_with_mode(init, periph.wifi, WifiStaDevice) {
@@ -578,10 +869,19 @@ pub fn net_task(_arg: usize) {
     }
 
     let mac = device.mac_address();
+    let mut device = LoopbackWifiDevice::new(device, mac);
     let mut if_cfg = IfaceConfig::new(HardwareAddress::Ethernet(EthernetAddress::from_bytes(&mac)));
 
     if_cfg.random_seed = uptime_ms().wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let mut iface = Interface::new(if_cfg, &mut device, now_smoltcp());
+    let lo_cidr = IpCidr::Ipv4(smoltcp::wire::Ipv4Cidr::new(
+        smoltcp::wire::Ipv4Address::new(127, 0, 0, 1),
+        8,
+    ));
+    iface.update_ip_addrs(|addrs| {
+        addrs.clear();
+        let _ = addrs.push(lo_cidr);
+    });
 
     let mut sockets_set = SocketSet::new(Vec::new());
     let dhcp_handle = sockets_set.add(dhcpv4::Socket::new());
@@ -663,17 +963,16 @@ pub fn net_task(_arg: usize) {
             // (wifi/SSH) — la matriz R5 lo verifica con SSH activo durante el advertise.
             crate::drivers::ble::poll_advertise();
 
-            let mut cmds = Vec::new();
-            {
-                let mut q = NET_CMD_QUEUE.lock();
-                cmds.extend(q.drain(..));
-            }
-
             let mut sockets_guard = NET_SOCKETS.lock();
             let sockets = sockets_guard.as_mut().unwrap();
 
+            let cmds: Vec<NetCmd> = NET_CMD_QUEUE.lock().drain(..).collect();
+
             if reconnect_dhcp || dhcp_reset_pending {
-                iface.update_ip_addrs(|a| a.clear());
+                iface.update_ip_addrs(|a| {
+                    a.clear();
+                    let _ = a.push(lo_cidr);
+                });
                 iface.routes_mut().remove_default_ipv4_route();
                 sockets.get_mut::<dhcpv4::Socket>(dhcp_handle).reset();
                 dhcp_reset_pending = false;
@@ -681,14 +980,42 @@ pub fn net_task(_arg: usize) {
 
             for cmd in cmds {
                 match cmd {
-                    NetCmd::Connect { handle, ip, port } => {
-                        let sock = sockets.get_mut::<tcp::Socket>(handle);
+                    NetCmd::Connect {
+                        handle,
+                        ip,
+                        port,
+                        status,
+                    } => {
+                        let is_valid_tcp = sockets.iter().any(|(h, s)| {
+                            h == handle && matches!(s, smoltcp::socket::Socket::Tcp(_))
+                        });
+                        if !is_valid_tcp {
+                            status.store(CONNECT_FAILED, Ordering::Release);
+                            continue;
+                        }
+                        let local_port = alloc_ephemeral_tcp_port(sockets);
+                        let (target_ip, local_ep) = if ip[0] == 127 {
+                            (
+                                [127, 0, 0, 1],
+                                smoltcp::wire::IpListenEndpoint {
+                                    addr: Some(smoltcp::wire::IpAddress::Ipv4(
+                                        smoltcp::wire::Ipv4Address::new(127, 0, 0, 1),
+                                    )),
+                                    port: local_port,
+                                },
+                            )
+                        } else {
+                            (ip, smoltcp::wire::IpListenEndpoint::from(local_port))
+                        };
                         let remote_addr = smoltcp::wire::IpAddress::Ipv4(
-                            smoltcp::wire::Ipv4Address::from_octets(ip),
+                            smoltcp::wire::Ipv4Address::from_octets(target_ip),
                         );
                         let remote_endpoint = smoltcp::wire::IpEndpoint::new(remote_addr, port);
-                        let local_port = 49152 + (uptime_ms() % 16384) as u16;
-                        let _ = sock.connect(iface.context(), remote_endpoint, local_port);
+                        let sock = sockets.get_mut::<tcp::Socket>(handle);
+                        match sock.connect(iface.context(), remote_endpoint, local_ep) {
+                            Ok(()) => status.store(CONNECT_STARTED, Ordering::Release),
+                            Err(_) => status.store(CONNECT_FAILED, Ordering::Release),
+                        }
                     }
                 }
             }
@@ -697,6 +1024,12 @@ pub fn net_task(_arg: usize) {
             // enlace: hacer poll/transmit sin asociación puede colgar el driver.
             if associated {
                 let _ = iface.poll(t, &mut device, sockets);
+                for _ in 0..8 {
+                    if !device.has_loopback_pending() {
+                        break;
+                    }
+                    let _ = iface.poll(t, &mut device, sockets);
+                }
             }
 
             let event = sockets.get_mut::<dhcpv4::Socket>(dhcp_handle).poll();
@@ -705,6 +1038,7 @@ pub fn net_task(_arg: usize) {
                     iface.update_ip_addrs(|addrs| {
                         addrs.clear();
                         let _ = addrs.push(IpCidr::Ipv4(config.address));
+                        let _ = addrs.push(lo_cidr);
                     });
                     CURRENT_PREFIX_LEN.store(config.address.prefix_len(), Ordering::Release);
                     if let Some(router) = config.router {
@@ -725,7 +1059,10 @@ pub fn net_task(_arg: usize) {
                     }
                 }
                 Some(dhcpv4::Event::Deconfigured) => {
-                    iface.update_ip_addrs(|addrs| addrs.clear());
+                    iface.update_ip_addrs(|addrs| {
+                        addrs.clear();
+                        let _ = addrs.push(lo_cidr);
+                    });
                     iface.routes_mut().remove_default_ipv4_route();
                     *CURRENT_IP.lock() = None;
                     *CURRENT_GW.lock() = None;
@@ -899,6 +1236,38 @@ pub fn net_task(_arg: usize) {
             // generados por SSH/ECHO en esta iteración sin esperar al siguiente turno de net_task.
             if associated {
                 let _ = iface.poll(t, &mut device, sockets);
+                for _ in 0..8 {
+                    if !device.has_loopback_pending() {
+                        break;
+                    }
+                    let _ = iface.poll(t, &mut device, sockets);
+                }
+            }
+
+            {
+                let now = uptime_ms();
+                let mut closing = CLOSING_TCP_SOCKETS.lock();
+                closing.retain(|&(handle, deadline)| {
+                    let exists = sockets
+                        .iter()
+                        .any(|(h, s)| h == handle && matches!(s, smoltcp::socket::Socket::Tcp(_)));
+                    if !exists {
+                        return false;
+                    }
+                    let sock = sockets.get_mut::<tcp::Socket>(handle);
+                    let done = sock.state() == tcp::State::Closed
+                        || (sock.state() == tcp::State::TimeWait && sock.send_queue() == 0);
+                    if done {
+                        sockets.remove(handle);
+                        false
+                    } else if now >= deadline {
+                        sock.abort();
+                        sockets.remove(handle);
+                        false
+                    } else {
+                        true
+                    }
+                });
             }
 
             if uptime_ms() >= next_link_check {

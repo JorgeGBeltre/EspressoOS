@@ -849,16 +849,9 @@ fn sys_socket(args: &[usize]) -> isize {
     };
     drop(guard);
 
-    let socket_inode = Arc::new(crate::vfs::socket::SocketInode {
-        handle: crate::arch::xtensa::sync::Mutex::new(handle),
-        is_udp,
-        is_icmp,
-        remote_endpoint: crate::arch::xtensa::sync::Mutex::new(None),
-        local_port: crate::arch::xtensa::sync::Mutex::new(None),
-        recv_timeout_ms: core::sync::atomic::AtomicU32::new(0),
-        non_blocking: core::sync::atomic::AtomicBool::new(false),
-        last_peer_ipv4: core::sync::atomic::AtomicU32::new(0),
-    });
+    let socket_inode = Arc::new(crate::vfs::socket::SocketInode::new(
+        handle, is_udp, is_icmp,
+    ));
 
     let open_file = match crate::vfs::OpenFile::new(socket_inode, crate::vfs::OpenFlags::RDWR) {
         Ok(f) => f,
@@ -902,46 +895,15 @@ fn sys_connect(args: &[usize]) -> isize {
         Err(e) => return e.as_errno(),
     };
 
-    let handle = match inode.as_socket() {
-        Some(h) => h,
-        None => return KError::InvalidArgument.as_errno(),
-    };
-
     let port = u16::from_be(addr.sin_port);
     let ip_bytes = addr.sin_addr.to_ne_bytes();
     let remote_addr =
         smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::from_octets(ip_bytes));
     let remote_endpoint = smoltcp::wire::IpEndpoint::new(remote_addr, port);
 
-    if inode.is_udp_socket() || inode.is_icmp_socket() {
-        let _ = inode.set_socket_remote_endpoint(remote_endpoint);
-        return 0;
-    }
-
-    let cmd = crate::drivers::wifi::NetCmd::Connect {
-        handle,
-        ip: ip_bytes,
-        port,
-    };
-    crate::drivers::wifi::NET_CMD_QUEUE.lock().push(cmd);
-
-    let mut guard = crate::drivers::wifi::NET_SOCKETS.lock();
-    if let Some(sockets) = guard.as_mut() {
-        let sock = sockets.get_mut::<smoltcp::socket::tcp::Socket>(handle);
-        match sock.state() {
-            smoltcp::socket::tcp::State::Established => 0,
-            smoltcp::socket::tcp::State::Closed => {
-                if sock.remote_endpoint().is_some() {
-                    KError::IoError.as_errno()
-                } else {
-                    KError::WouldBlock.as_errno()
-                }
-            }
-            smoltcp::socket::tcp::State::SynSent => KError::WouldBlock.as_errno(),
-            _ => KError::IoError.as_errno(),
-        }
-    } else {
-        KError::IoError.as_errno()
+    match inode.connect(remote_endpoint) {
+        Ok(()) => 0,
+        Err(e) => e.as_errno(),
     }
 }
 

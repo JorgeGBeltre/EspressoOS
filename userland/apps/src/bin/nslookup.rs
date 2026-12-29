@@ -118,6 +118,33 @@ fn print_dec(mut n: usize) {
     }
 }
 
+fn skip_dns_name(pkt: &[u8], mut idx: usize) -> Option<usize> {
+    let mut jumps = 0usize;
+    loop {
+        if idx >= pkt.len() || jumps > 64 {
+            return None;
+        }
+        let len = pkt[idx];
+        if len == 0 {
+            return Some(idx + 1);
+        }
+        if (len & 0xC0) == 0xC0 {
+            if idx + 2 > pkt.len() {
+                return None;
+            }
+            return Some(idx + 2);
+        }
+        if (len & 0xC0) != 0 {
+            return None;
+        }
+        idx = idx.checked_add(1 + len as usize)?;
+        if idx > pkt.len() {
+            return None;
+        }
+        jumps += 1;
+    }
+}
+
 fn print_ip(ip: &[u8; 4]) {
     print_dec(ip[0] as usize);
     print!(".");
@@ -270,44 +297,34 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     println!("{}", host);
 
     // Skip Header (12 bytes) and Question Section
+    let qdcount = ((resp[4] as usize) << 8) | (resp[5] as usize);
     let mut idx = 12;
-    while idx < n && resp[idx] != 0 {
-        if resp[idx] & 0xC0 == 0xC0 {
-            idx += 2;
-            break;
+    for _ in 0..qdcount {
+        match skip_dns_name(&resp[..n], idx) {
+            Some(nxt) if nxt + 4 <= n => idx = nxt + 4,
+            _ => {
+                println!("nslookup: malformed DNS question section");
+                return 1;
+            }
         }
-        idx += 1 + resp[idx] as usize;
     }
-    if idx < n && resp[idx] == 0 {
-        idx += 1;
-    }
-    idx += 4; // Skip QTYPE and QCLASS
 
     // Parse Answers
     let mut found = false;
     for _ in 0..ancount {
-        if idx >= n {
-            break;
-        }
-        // Skip NAME (pointer or labels)
-        if resp[idx] & 0xC0 == 0xC0 {
-            idx += 2;
-        } else {
-            while idx < n && resp[idx] != 0 {
-                idx += 1 + resp[idx] as usize;
-            }
-            if idx < n && resp[idx] == 0 {
-                idx += 1;
-            }
-        }
-        if idx + 10 > n {
-            break;
-        }
+        let nxt = match skip_dns_name(&resp[..n], idx) {
+            Some(v) if v + 10 <= n => v,
+            _ => break,
+        };
+        idx = nxt;
         let atype = ((resp[idx] as u16) << 8) | (resp[idx + 1] as u16);
         let rdlen = ((resp[idx + 8] as usize) << 8) | (resp[idx + 9] as usize);
         idx += 10;
+        if idx + rdlen > n {
+            break;
+        }
 
-        if atype == 1 && rdlen == 4 && idx + 4 <= n {
+        if atype == 1 && rdlen == 4 {
             let mut ip = [0u8; 4];
             ip.copy_from_slice(&resp[idx..idx + 4]);
             print!("Address:   ");

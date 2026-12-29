@@ -2,98 +2,71 @@
 #![no_main]
 
 use libc::{
-    arg, close, connect, println, read, settimeofday, sockaddr_in, socket,
-    timeval, write, setsockopt_timeout,
+    arg, close, connect, put_u32, putln, puts, read, resolve_ipv4, setsockopt_timeout,
+    settimeofday, sockaddr_in, socket, timeval, write,
 };
-
-fn parse_ip(s: &str) -> Option<[u8; 4]> {
-    let mut ip = [0u8; 4];
-    let mut part = 0;
-    let mut val = 0u32;
-    let mut has_digits = false;
-    for &b in s.as_bytes() {
-        if b == b'.' {
-            if part >= 3 || !has_digits {
-                return None;
-            }
-            ip[part] = val as u8;
-            part += 1;
-            val = 0;
-            has_digits = false;
-        } else if b >= b'0' && b <= b'9' {
-            val = val * 10 + (b - b'0') as u32;
-            if val > 255 {
-                return None;
-            }
-            has_digits = true;
-        } else {
-            return None;
-        }
-    }
-    if part != 3 || !has_digits {
-        return None;
-    }
-    ip[3] = val as u8;
-    Some(ip)
-}
 
 #[no_mangle]
 pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
-    let server_str = if argc > 1 {
+    let default_ntp = argc <= 1;
+    let server_str = if !default_ntp {
         unsafe { arg(argv, 1) }
     } else {
-        "128.138.140.44" // Default NIST NTP server
+        "time.cloudflare.com"
     };
 
-    let ip = match parse_ip(server_str) {
+    let ip = match resolve_ipv4(server_str) {
         Some(addr) => addr,
+        None if default_ntp => [162, 159, 200, 1],
         None => {
-            println!("[sntp] Error: invalid IPv4 server address '{}'", server_str);
+            puts("[sntp] Error: unknown host or invalid IPv4 address '");
+            puts(server_str);
+            putln("'");
             return 1;
         }
     };
 
-    println!("[sntp] Starting time synchronization with {}...", server_str);
+    puts("[sntp] Starting time synchronization with ");
+    puts(server_str);
+    putln("...");
 
-    let fd = socket(2, 2, 0); // AF_INET, SOCK_DGRAM
+    let fd = socket(2, 2, 0);
     if fd < 0 {
-        println!("[sntp] Error: failed to create UDP socket");
+        putln("[sntp] Error: failed to create UDP socket");
         return 1;
     }
 
-    // Configure 2000 ms (2 seconds) read timeout on UDP socket
-    if setsockopt_timeout(fd as i32, 2000) < 0 {
-        println!("[sntp] Warning: failed to set socket read timeout");
-    }
-
-    let ip_u32 = u32::from_ne_bytes(ip);
-    let port = 123u16;
+    let _ = setsockopt_timeout(fd as i32, 2000);
 
     let addr = sockaddr_in {
         sin_family: 2,
-        sin_port: port.to_be(),
-        sin_addr: ip_u32,
+        sin_port: 123u16.to_be(),
+        sin_addr: u32::from_ne_bytes(ip),
         sin_zero: [0; 8],
     };
 
     if connect(fd as i32, &addr) < 0 {
-        println!("[sntp] Error: failed to connect UDP socket to {}:123", server_str);
+        putln("[sntp] Error: failed to connect UDP socket");
         close(fd as i32);
         return 1;
     }
 
     let mut pkt = [0u8; 48];
-    pkt[0] = 0x1B; // LI=0, VN=3 (SNTPv3), Mode=3 (Client)
+    pkt[0] = 0x1B;
 
-    let max_attempts = 3;
+    let max_attempts = 3u32;
     let mut resp = [0u8; 48];
     let mut success = false;
 
     for attempt in 1..=max_attempts {
-        println!("[sntp] Sending SNTP request to {} (attempt {}/{})...", server_str, attempt, max_attempts);
-        
+        puts("[sntp] Sending SNTP request (attempt ");
+        put_u32(attempt);
+        puts("/");
+        put_u32(max_attempts);
+        putln(")...");
+
         if write(fd as i32, &pkt) < 0 {
-            println!("[sntp] Error sending request on attempt {}", attempt);
+            putln("[sntp] Error sending request");
             continue;
         }
 
@@ -101,25 +74,21 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         if n == 48 {
             success = true;
             break;
-        } else if n < 0 {
-            println!("[sntp] Attempt {} timed out or failed (code {})", attempt, n);
-        } else {
-            println!("[sntp] Attempt {} received invalid packet length ({})", attempt, n);
         }
+        putln("[sntp] Attempt timed out or failed");
     }
 
     close(fd as i32);
 
     if !success {
-        println!("[sntp] Error: NTP server {} did not respond after {} attempts.", server_str, max_attempts);
+        putln("[sntp] Error: NTP server did not respond");
         return 1;
     }
 
     let seconds_1900 = u32::from_be_bytes([resp[40], resp[41], resp[42], resp[43]]);
-    let ntp_offset = 2208988800u32; // Offset between 1900-01-01 and 1970-01-01
-
+    let ntp_offset = 2208988800u32;
     if seconds_1900 < ntp_offset {
-        println!("[sntp] Error: received timestamp (0x{:08X}) is invalid or prior to 1970", seconds_1900);
+        putln("[sntp] Error: invalid NTP timestamp");
         return 1;
     }
 
@@ -129,12 +98,14 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         tv_usec: 0,
     };
 
-    println!("[sntp] Received NTP time: {} s (Unix Epoch)", unix_secs);
+    puts("[sntp] Received NTP time: ");
+    put_u32(unix_secs);
+    putln(" s (Unix Epoch)");
     if settimeofday(&tv) < 0 {
-        println!("[sntp] Error: settimeofday failed");
+        putln("[sntp] Error: settimeofday failed");
         return 1;
     }
 
-    println!("[sntp] Clock synchronized successfully!");
+    putln("[sntp] Clock synchronized successfully!");
     0
 }

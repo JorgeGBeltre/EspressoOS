@@ -360,6 +360,445 @@ pub fn recv(fd: i32, buf: &mut [u8]) -> isize {
     read(fd, buf)
 }
 
+#[inline(never)]
+fn trim_ascii_bytes(mut b: &[u8]) -> &[u8] {
+    while let Some(&c) = b.first() {
+        if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+            b = &b[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&c) = b.last() {
+        if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+            b = &b[..b.len() - 1];
+        } else {
+            break;
+        }
+    }
+    b
+}
+
+#[inline(never)]
+fn strip_comment_and_trim(line: &[u8]) -> &[u8] {
+    let mut end = line.len();
+    let mut i = 0usize;
+    while i < line.len() {
+        if line[i] == b'#' {
+            end = i;
+            break;
+        }
+        i += 1;
+    }
+    trim_ascii_bytes(&line[..end])
+}
+
+#[inline(never)]
+fn next_ws_token<'a>(s: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+    let mut i = 0usize;
+    while i < s.len() && (s[i] == b' ' || s[i] == b'\t' || s[i] == b'\r') {
+        i += 1;
+    }
+    if i >= s.len() {
+        return None;
+    }
+    let start = i;
+    while i < s.len() && s[i] != b' ' && s[i] != b'\t' && s[i] != b'\r' {
+        i += 1;
+    }
+    Some((&s[start..i], &s[i..]))
+}
+
+#[inline(never)]
+fn eq_ascii_icase(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        let ca = if a[i] >= b'A' && a[i] <= b'Z' { a[i] + 32 } else { a[i] };
+        let cb = if b[i] >= b'A' && b[i] <= b'Z' { b[i] + 32 } else { b[i] };
+        if ca != cb {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline(never)]
+fn parse_ipv4_bytes(b: &[u8]) -> Option<[u8; 4]> {
+    let mut ip = [0u8; 4];
+    let mut part = 0usize;
+    let mut val = 0u32;
+    let mut has_digits = false;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'.' {
+            if part >= 3 || !has_digits {
+                return None;
+            }
+            ip[part] = val as u8;
+            part += 1;
+            val = 0;
+            has_digits = false;
+        } else if c >= b'0' && c <= b'9' {
+            val = val * 10 + (c - b'0') as u32;
+            if val > 255 {
+                return None;
+            }
+            has_digits = true;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if part != 3 || !has_digits {
+        return None;
+    }
+    ip[3] = val as u8;
+    Some(ip)
+}
+
+pub fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
+    parse_ipv4_bytes(s.as_bytes())
+}
+
+#[inline(never)]
+fn skip_dns_name(pkt: &[u8], mut idx: usize) -> Option<usize> {
+    let mut jumps = 0usize;
+    loop {
+        if idx >= pkt.len() || jumps > 64 {
+            return None;
+        }
+        let len = pkt[idx];
+        if len == 0 {
+            return Some(idx + 1);
+        }
+        if (len & 0xC0) == 0xC0 {
+            if idx + 2 > pkt.len() {
+                return None;
+            }
+            return Some(idx + 2);
+        }
+        if (len & 0xC0) != 0 {
+            return None;
+        }
+        idx = idx.checked_add(1 + len as usize)?;
+        if idx > pkt.len() {
+            return None;
+        }
+        jumps += 1;
+    }
+}
+
+#[inline(never)]
+fn lookup_etc_hosts(host: &[u8]) -> Option<[u8; 4]> {
+    let fd = open("/etc/hosts", O_RDONLY);
+    if fd >= 0 {
+        let mut buf = [0u8; 512];
+        let n = read(fd as i32, &mut buf);
+        let _ = close(fd as i32);
+        if n > 0 {
+            let data = &buf[..n as usize];
+            let mut start = 0usize;
+            while start < data.len() {
+                let mut end = start;
+                while end < data.len() && data[end] != b'\n' {
+                    end += 1;
+                }
+                let line = strip_comment_and_trim(&data[start..end]);
+                start = end + 1;
+                if let Some((ip_tok, mut rest)) = next_ws_token(line) {
+                    if let Some(ip) = parse_ipv4_bytes(ip_tok) {
+                        while let Some((mut alias, tail)) = next_ws_token(rest) {
+                            rest = tail;
+                            if alias.last() == Some(&b'.') {
+                                alias = &alias[..alias.len() - 1];
+                            }
+                            if eq_ascii_icase(alias, host) {
+                                return Some(ip);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if eq_ascii_icase(host, b"localhost") {
+        return Some([127, 0, 0, 1]);
+    }
+    None
+}
+
+#[inline(never)]
+fn nss_hosts_modes() -> (bool, bool, bool) {
+    let fd = open("/etc/nsswitch.conf", O_RDONLY);
+    if fd < 0 {
+        return (true, true, false);
+    }
+    let mut buf = [0u8; 256];
+    let n = read(fd as i32, &mut buf);
+    let _ = close(fd as i32);
+    if n <= 0 {
+        return (true, true, false);
+    }
+    let data = &buf[..n as usize];
+    let mut start = 0usize;
+    while start < data.len() {
+        let mut end = start;
+        while end < data.len() && data[end] != b'\n' {
+            end += 1;
+        }
+        let line = strip_comment_and_trim(&data[start..end]);
+        start = end + 1;
+        if line.len() >= 6 && &line[..6] == b"hosts:" {
+            let mut rest = &line[6..];
+            let mut use_files = false;
+            let mut use_dns = false;
+            let mut first = 0u8;
+            while let Some((tok, tail)) = next_ws_token(rest) {
+                rest = tail;
+                if tok == b"files" {
+                    use_files = true;
+                    if first == 0 {
+                        first = 1;
+                    }
+                } else if tok == b"dns" {
+                    use_dns = true;
+                    if first == 0 {
+                        first = 2;
+                    }
+                }
+            }
+            if use_files || use_dns {
+                return (use_files, use_dns, first == 2);
+            }
+        }
+    }
+    (true, true, false)
+}
+
+#[inline(never)]
+fn load_nameservers(out: &mut [[u8; 4]; 3]) -> usize {
+    let mut count = 0usize;
+    let fd = open("/etc/resolv.conf", O_RDONLY);
+    if fd >= 0 {
+        let mut buf = [0u8; 256];
+        let n = read(fd as i32, &mut buf);
+        let _ = close(fd as i32);
+        if n > 0 {
+            let data = &buf[..n as usize];
+            let mut start = 0usize;
+            while start < data.len() {
+                let mut end = start;
+                while end < data.len() && data[end] != b'\n' {
+                    end += 1;
+                }
+                let line = strip_comment_and_trim(&data[start..end]);
+                start = end + 1;
+                if let Some((kw, rest)) = next_ws_token(line) {
+                    if kw == b"nameserver" {
+                        if let Some((ip_tok, _)) = next_ws_token(rest) {
+                            if let Some(ip) = parse_ipv4_bytes(ip_tok) {
+                                out[count] = ip;
+                                count += 1;
+                                if count >= out.len() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if count == 0 {
+        out[0] = [8, 8, 8, 8];
+        out[1] = [1, 1, 1, 1];
+        count = 2;
+    }
+    count
+}
+
+#[inline(never)]
+fn query_dns_ipv4(host: &[u8]) -> Option<[u8; 4]> {
+    if host.is_empty() || host.len() > 253 {
+        return None;
+    }
+    let txid: u16 = ((uptime_ms() as u16) ^ (getpid() as u16).wrapping_mul(257)) | 1;
+    let mut qpkt = [0u8; 288];
+    qpkt[0..2].copy_from_slice(&txid.to_be_bytes());
+    qpkt[2] = 0x01;
+    qpkt[5] = 0x01;
+    let mut off = 12usize;
+
+    let mut lstart = 0usize;
+    while lstart <= host.len() {
+        let mut lend = lstart;
+        while lend < host.len() && host[lend] != b'.' {
+            let ch = host[lend];
+            if ch <= 0x20 || ch >= 0x7f {
+                return None;
+            }
+            lend += 1;
+        }
+        let llen = lend - lstart;
+        if llen == 0 || llen > 63 || off + 1 + llen + 5 >= qpkt.len() {
+            return None;
+        }
+        qpkt[off] = llen as u8;
+        off += 1;
+        qpkt[off..off + llen].copy_from_slice(&host[lstart..lend]);
+        off += llen;
+        if lend == host.len() {
+            break;
+        }
+        lstart = lend + 1;
+        if lstart == host.len() {
+            return None;
+        }
+    }
+    qpkt[off] = 0;
+    qpkt[off + 2] = 1;
+    qpkt[off + 4] = 1;
+    let qlen = off + 5;
+
+    let mut servers = [[0u8; 4]; 3];
+    let nservers = load_nameservers(&mut servers);
+    let mut resp = [0u8; 512];
+
+    let mut si = 0usize;
+    while si < nservers {
+        let srv = servers[si];
+        si += 1;
+        let fd = socket(2, 2, 0);
+        if fd < 0 {
+            return None;
+        }
+        let _ = setsockopt_timeout(fd as i32, 2000);
+        let addr = sockaddr_in {
+            sin_family: 2,
+            sin_port: 53u16.to_be(),
+            sin_addr: u32::from_ne_bytes(srv),
+            sin_zero: [0; 8],
+        };
+        if connect(fd as i32, &addr) < 0 {
+            let _ = close(fd as i32);
+            continue;
+        }
+        if write(fd as i32, &qpkt[..qlen]) < 0 {
+            let _ = close(fd as i32);
+            continue;
+        }
+        let rn = read(fd as i32, &mut resp);
+        let _ = close(fd as i32);
+        if rn < 12 {
+            continue;
+        }
+        let n = rn as usize;
+        if u16::from_be_bytes([resp[0], resp[1]]) != txid || (resp[2] & 0x80) == 0 {
+            continue;
+        }
+        let rcode = resp[3] & 0x0F;
+        if rcode == 3 {
+            return None;
+        }
+        if rcode != 0 {
+            continue;
+        }
+        let qdcount = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+        let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+        if ancount == 0 {
+            return None;
+        }
+
+        let mut idx = 12usize;
+        let mut q_ok = true;
+        let mut qi = 0usize;
+        while qi < qdcount {
+            match skip_dns_name(&resp[..n], idx) {
+                Some(nxt) if nxt + 4 <= n => idx = nxt + 4,
+                _ => {
+                    q_ok = false;
+                    break;
+                }
+            }
+            qi += 1;
+        }
+        if !q_ok {
+            continue;
+        }
+
+        let mut ai = 0usize;
+        while ai < ancount {
+            ai += 1;
+            let nxt = match skip_dns_name(&resp[..n], idx) {
+                Some(v) if v + 10 <= n => v,
+                _ => break,
+            };
+            idx = nxt;
+            let atype = u16::from_be_bytes([resp[idx], resp[idx + 1]]);
+            let aclass = u16::from_be_bytes([resp[idx + 2], resp[idx + 3]]);
+            let rdlen = u16::from_be_bytes([resp[idx + 8], resp[idx + 9]]) as usize;
+            idx += 10;
+            if idx + rdlen > n {
+                break;
+            }
+            if atype == 1 && aclass == 1 && rdlen == 4 {
+                return Some([resp[idx], resp[idx + 1], resp[idx + 2], resp[idx + 3]]);
+            }
+            idx += rdlen;
+        }
+    }
+    None
+}
+
+#[inline(never)]
+pub fn resolve_ipv4(host: &str) -> Option<[u8; 4]> {
+    let trimmed = trim_ascii_bytes(host.as_bytes());
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(ip) = parse_ipv4_bytes(trimmed) {
+        return Some(ip);
+    }
+    let clean = if trimmed.last() == Some(&b'.') {
+        &trimmed[..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    if clean.is_empty() {
+        return None;
+    }
+    let (use_files, use_dns, dns_first) = nss_hosts_modes();
+    if dns_first {
+        if use_dns {
+            if let Some(ip) = query_dns_ipv4(clean) {
+                return Some(ip);
+            }
+        }
+        if use_files {
+            if let Some(ip) = lookup_etc_hosts(clean) {
+                return Some(ip);
+            }
+        }
+    } else {
+        if use_files {
+            if let Some(ip) = lookup_etc_hosts(clean) {
+                return Some(ip);
+            }
+        }
+        if use_dns {
+            if let Some(ip) = query_dns_ipv4(clean) {
+                return Some(ip);
+            }
+        }
+    }
+    None
+}
+
 pub fn ota_state(op: usize, state: usize) -> isize {
     unsafe { syscall(25, op, state, 0, 0, 0, 0) }
 }

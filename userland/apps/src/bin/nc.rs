@@ -2,40 +2,9 @@
 #![no_main]
 
 use libc::{
-    accept, arg, bind, close, connect, listen, print, println, read, setsockopt_timeout,
-    sockaddr_in, socket, write,
+    accept, arg, bind, close, connect, listen, print, println, read, resolve_ipv4,
+    setsockopt_timeout, sockaddr_in, socket, write,
 };
-
-fn parse_ip(s: &str) -> Option<[u8; 4]> {
-    let mut ip = [0u8; 4];
-    let mut part = 0;
-    let mut val = 0u32;
-    let mut has_digits = false;
-    for &b in s.as_bytes() {
-        if b == b'.' {
-            if part >= 3 || !has_digits {
-                return None;
-            }
-            ip[part] = val as u8;
-            part += 1;
-            val = 0;
-            has_digits = false;
-        } else if b >= b'0' && b <= b'9' {
-            val = val * 10 + (b - b'0') as u32;
-            if val > 255 {
-                return None;
-            }
-            has_digits = true;
-        } else {
-            return None;
-        }
-    }
-    if part != 3 || !has_digits {
-        return None;
-    }
-    ip[3] = val as u8;
-    Some(ip)
-}
 
 fn parse_port(s: &str) -> Option<u16> {
     let mut v = 0u32;
@@ -173,10 +142,10 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         }
     };
 
-    let ip = match parse_ip(host) {
+    let ip = match resolve_ipv4(host) {
         Some(addr) => addr,
         None => {
-            println!("nc: invalid IPv4 address '{}'", host);
+            println!("nc: unknown host or invalid IPv4 address '{}'", host);
             close(sock as i32);
             return 1;
         }

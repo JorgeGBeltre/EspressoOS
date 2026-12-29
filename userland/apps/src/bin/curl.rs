@@ -1,38 +1,10 @@
 #![no_std]
 #![no_main]
 
-use libc::{arg, close, connect, print, println, read, setsockopt_timeout, sockaddr_in, socket, write};
-
-fn parse_ip(s: &str) -> Option<[u8; 4]> {
-    let mut ip = [0u8; 4];
-    let mut part = 0;
-    let mut val = 0u32;
-    let mut has_digits = false;
-    for &b in s.as_bytes() {
-        if b == b'.' {
-            if part >= 3 || !has_digits {
-                return None;
-            }
-            ip[part] = val as u8;
-            part += 1;
-            val = 0;
-            has_digits = false;
-        } else if b >= b'0' && b <= b'9' {
-            val = val * 10 + (b - b'0') as u32;
-            if val > 255 {
-                return None;
-            }
-            has_digits = true;
-        } else {
-            return None;
-        }
-    }
-    if part != 3 || !has_digits {
-        return None;
-    }
-    ip[3] = val as u8;
-    Some(ip)
-}
+use libc::{
+    arg, close, connect, put_u32, putln, puts, read, resolve_ipv4, setsockopt_timeout, sockaddr_in,
+    socket, write,
+};
 
 fn parse_port(s: &str) -> Option<u16> {
     let mut v = 0u32;
@@ -58,7 +30,7 @@ fn parse_port(s: &str) -> Option<u16> {
 #[no_mangle]
 pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     if argc < 2 {
-        println!("Usage: curl [-i] <IPv4> [port] [path]");
+        putln("Usage: curl [-i] <host|IPv4|http://host[:port][/path]> [port] [path]");
         return 1;
     }
 
@@ -69,42 +41,86 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         include_headers = true;
         arg_idx += 1;
         if arg_idx >= argc {
-            println!("Usage: curl [-i] <IPv4> [port] [path]");
+            putln("Usage: curl [-i] <host|IPv4|http://host[:port][/path]> [port] [path]");
             return 1;
         }
     }
 
-    let host = unsafe { arg(argv, arg_idx) };
-    let ip = match parse_ip(host) {
-        Some(addr) => addr,
-        None => {
-            println!("curl: invalid IPv4 address '{}'", host);
-            return 1;
-        }
-    };
+    let target = unsafe { arg(argv, arg_idx) };
+    let tb = target.as_bytes();
+    if tb.len() >= 8 && &tb[..8] == b"https://" {
+        putln("curl: HTTPS/TLS is not supported in userland; use http:// or port 80");
+        return 1;
+    }
     arg_idx += 1;
 
-    let port = if arg_idx < argc {
-        let p_str = unsafe { arg(argv, arg_idx) };
-        if let Some(p) = parse_port(p_str) {
-            arg_idx += 1;
-            p
-        } else {
-            80u16
+    let (host, mut port, mut path) = if tb.len() >= 7 && &tb[..7] == b"http://" {
+        let rest = &target[7..];
+        let rb = rest.as_bytes();
+        let mut slash_pos = None;
+        let mut i = 0usize;
+        while i < rb.len() {
+            if rb[i] == b'/' {
+                slash_pos = Some(i);
+                break;
+            }
+            i += 1;
         }
+        let (authority, url_path) = match slash_pos {
+            Some(s) => (&rest[..s], &rest[s..]),
+            None => (rest, "/"),
+        };
+        let ab = authority.as_bytes();
+        let mut colon_pos = None;
+        let mut j = 0usize;
+        while j < ab.len() {
+            if ab[j] == b':' {
+                colon_pos = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        let (h, p) = match colon_pos {
+            Some(c) => match parse_port(&authority[c + 1..]) {
+                Some(pv) => (&authority[..c], pv),
+                None => {
+                    puts("curl: invalid port '");
+                    puts(&authority[c + 1..]);
+                    putln("'");
+                    return 1;
+                }
+            },
+            None => (authority, 80u16),
+        };
+        (h, p, url_path)
     } else {
-        80u16
+        (target, 80u16, "/")
     };
 
-    let path = if arg_idx < argc {
-        unsafe { arg(argv, arg_idx) }
-    } else {
-        "/"
+    if arg_idx < argc {
+        let p_str = unsafe { arg(argv, arg_idx) };
+        if let Some(p) = parse_port(p_str) {
+            port = p;
+            arg_idx += 1;
+        }
+    }
+    if arg_idx < argc {
+        path = unsafe { arg(argv, arg_idx) };
+    }
+
+    let ip = match resolve_ipv4(host) {
+        Some(addr) => addr,
+        None => {
+            puts("curl: could not resolve host '");
+            puts(host);
+            putln("'");
+            return 1;
+        }
     };
 
     let fd = socket(2, 1, 0); // AF_INET, SOCK_STREAM
     if fd < 0 {
-        println!("curl: failed to create TCP socket");
+        putln("curl: failed to create TCP socket");
         return 1;
     }
 
@@ -118,7 +134,11 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     };
 
     if connect(fd as i32, &addr) < 0 {
-        println!("curl: failed to connect to {}:{}", host, port);
+        puts("curl: failed to connect to ");
+        puts(host);
+        puts(":");
+        put_u32(port as u32);
+        putln("");
         close(fd as i32);
         return 1;
     }

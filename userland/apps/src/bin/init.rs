@@ -86,9 +86,14 @@ static mut DIR_BUF: [u8; 1024] = [0; 1024];
 fn klog(msg: &str) {
     let fd = open("/dev/log", O_WRONLY);
     if fd >= 0 {
-        let _ = write(fd as i32, b"[init] ");
-        let _ = write(fd as i32, msg.as_bytes());
-        let _ = write(fd as i32, b"\n");
+        let mut line = [0u8; 160];
+        let prefix = b"[init] ";
+        line[..prefix.len()].copy_from_slice(prefix);
+        let max_msg = (line.len() - prefix.len() - 1).min(msg.len());
+        line[prefix.len()..prefix.len() + max_msg].copy_from_slice(&msg.as_bytes()[..max_msg]);
+        let total = prefix.len() + max_msg;
+        line[total] = b'\n';
+        let _ = write(fd as i32, &line[..total + 1]);
         close(fd as i32);
     }
 }

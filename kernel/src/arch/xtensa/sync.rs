@@ -106,13 +106,20 @@ impl<T> Mutex<T> {
 
 impl<T: ?Sized> Mutex<T> {
     pub fn lock(&self) -> MutexGuard<'_, T> {
-        let irq_state = interrupts::disable();
+        let mut irq_state = interrupts::disable();
         let core = current_core_id();
         if self.owner.load(Ordering::Relaxed) == core {
             interrupts::restore(irq_state);
             panic!("Kernel Mutex deadlock detected: core {} re-entered Mutex", core - 1);
         }
-        self.lock.lock();
+        while !self.lock.try_lock() {
+            interrupts::restore(irq_state);
+            while self.lock.is_locked() {
+                crate::scheduler::core_sync::poll_park_request_iram();
+                core::hint::spin_loop();
+            }
+            irq_state = interrupts::disable();
+        }
         self.owner.store(core, Ordering::Relaxed);
         MutexGuard {
             mutex: self,
@@ -143,6 +150,13 @@ impl<T: ?Sized> Mutex<T> {
 
     pub fn get_mut(&mut self) -> &mut T {
         unsafe { &mut *self.data.get() }
+    }
+
+    /// Releases the mutex after a context-switch trampoline has already vacated
+    /// the outgoing task's stack while keeping interrupts masked.
+    pub unsafe fn force_unlock(&self) {
+        self.owner.store(0, Ordering::Relaxed);
+        self.lock.unlock();
     }
 }
 

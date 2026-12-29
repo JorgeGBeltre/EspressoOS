@@ -146,10 +146,12 @@ impl Inode for SysFsFile {
                 let core = crate::scheduler::core_sync::current_core_id();
                 if cfg!(feature = "smp") {
                     let running = crate::scheduler::core_sync::is_running();
+                    let ticks = crate::scheduler::core_sync::core1_ticks();
                     alloc::format!(
-                        "smp: enabled\ncore: {}\napp_cpu: {}\n",
+                        "smp: enabled\ncore: {}\napp_cpu: {}\ncore1_ticks: {}\n",
                         core,
-                        if running { "active" } else { "not started" }
+                        if running { "active" } else { "not started" },
+                        ticks
                     )
                 } else {
                     alloc::format!("smp: disabled (build --features smp)\ncore: {}\n", core)

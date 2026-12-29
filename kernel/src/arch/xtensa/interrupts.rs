@@ -20,10 +20,10 @@ unsafe extern "C" fn __level_1_interrupt(
 ) {
     handle_interrupts(level, save_frame);
 
+    let _ = crate::scheduler::process::check_signals(save_frame);
     if crate::scheduler::need_resched() {
         crate::scheduler::preempt_switch(save_frame);
     }
-    let _ = crate::scheduler::process::check_signals(save_frame);
 }
 
 #[inline(always)]

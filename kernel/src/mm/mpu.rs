@@ -43,9 +43,30 @@ pub fn configure_stack_guard(core: usize, sp_min: u32, sp_max: u32) {
     imp::configure_stack_guard(core, sp_min, sp_max);
 }
 
-pub fn prepare_world_switch(is_user: bool, next_sp: u32) {
+#[inline(always)]
+pub fn pause_stack_guard(core: usize) -> u32 {
     #[cfg(feature = "pms")]
-    imp::prepare_world_switch(is_user, next_sp);
+    {
+        return imp::pause_stack_guard(core);
+    }
+    #[cfg(not(feature = "pms"))]
+    {
+        let _ = core;
+        0
+    }
+}
+
+#[inline(always)]
+pub fn restore_stack_guard(core: usize, saved: u32) {
+    #[cfg(feature = "pms")]
+    imp::restore_stack_guard(core, saved);
+    #[cfg(not(feature = "pms"))]
+    let _ = (core, saved);
+}
+
+pub fn prepare_world_switch(core: usize, is_user: bool, next_sp: u32) {
+    #[cfg(feature = "pms")]
+    imp::prepare_world_switch(core, is_user, next_sp);
 }
 
 #[cfg(feature = "pms")]
@@ -164,9 +185,58 @@ mod imp {
         }
     }
 
-    pub fn prepare_world_switch(is_user: bool, next_sp: u32) {
+    #[link_section = ".rwtext"]
+    pub fn pause_stack_guard(core: usize) -> u32 {
+        let debug = unsafe { &*esp_hal::peripherals::ASSIST_DEBUG::PTR };
+        if core == 1 {
+            let prev = debug.core_1_montr_ena().read().bits();
+            debug.core_1_montr_ena().modify(|_, w| {
+                w.core_1_sp_spill_min_ena().clear_bit();
+                w.core_1_sp_spill_max_ena().clear_bit()
+            });
+            prev
+        } else {
+            let prev = debug.core_0_montr_ena().read().bits();
+            debug.core_0_montr_ena().modify(|_, w| {
+                w.core_0_sp_spill_min_ena().clear_bit();
+                w.core_0_sp_spill_max_ena().clear_bit()
+            });
+            prev
+        }
+    }
+
+    #[link_section = ".rwtext"]
+    pub fn restore_stack_guard(core: usize, saved: u32) {
+        let debug = unsafe { &*esp_hal::peripherals::ASSIST_DEBUG::PTR };
+        if core == 1 {
+            debug
+                .core_1_montr_ena()
+                .write(|w| unsafe { w.bits(saved) });
+        } else {
+            debug
+                .core_0_montr_ena()
+                .write(|w| unsafe { w.bits(saved) });
+        }
+    }
+
+    pub fn prepare_world_switch(core: usize, is_user: bool, next_sp: u32) {
         let wcl = unsafe { &*esp_hal::peripherals::WCL::PTR };
-        if is_user {
+        if core == 1 {
+            if is_user {
+                let next_pc = unsafe { *(next_sp as *const u32) };
+                wcl.core_1_world_prepare()
+                    .write(|w| unsafe { w.core_1_world_prepare().bits(1) });
+                wcl.core_1_world_trigger_addr()
+                    .write(|w| unsafe { w.core_1_world_trigger_addr().bits(next_pc) });
+                wcl.core_1_world_update()
+                    .write(|w| unsafe { w.core_1_update().bits(1) });
+            } else {
+                wcl.core_1_world_prepare()
+                    .write(|w| unsafe { w.core_1_world_prepare().bits(0) });
+                wcl.core_1_world_update()
+                    .write(|w| unsafe { w.core_1_update().bits(1) });
+            }
+        } else if is_user {
             let next_pc = unsafe { *(next_sp as *const u32) };
             wcl.core_0_world_prepare()
                 .write(|w| unsafe { w.core_0_world_prepare().bits(1) });

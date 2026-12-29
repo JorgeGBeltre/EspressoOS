@@ -74,6 +74,9 @@ struct Scheduler {
 
     #[cfg(feature = "smp")]
     idle1: Tid,
+
+    #[cfg(feature = "smp")]
+    slice_remaining1: u32,
 }
 
 impl Scheduler {
@@ -115,6 +118,62 @@ use core::sync::atomic::{AtomicBool, Ordering};
 static NEED_RESCHED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
 static RESTART_SYSCALL: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+extern "C" {
+    fn restore_context();
+}
+
+const CORE_SWITCH_STACK_LEN: usize = 4096;
+const PS_EXCM_BIT: u32 = 1 << 4;
+
+#[repr(C, align(16))]
+struct CoreSwitchStack([u8; CORE_SWITCH_STACK_LEN]);
+
+#[repr(C, align(16))]
+struct AlignedExitFrame(core::mem::MaybeUninit<esp_hal::xtensa_lx_rt::exception::Context>);
+
+static mut CORE_SWITCH_STACK: [CoreSwitchStack; 2] = [
+    CoreSwitchStack([0; CORE_SWITCH_STACK_LEN]),
+    CoreSwitchStack([0; CORE_SWITCH_STACK_LEN]),
+];
+
+static mut CORE_EXIT_FRAME: [AlignedExitFrame; 2] = [
+    AlignedExitFrame(core::mem::MaybeUninit::uninit()),
+    AlignedExitFrame(core::mem::MaybeUninit::uninit()),
+];
+
+#[inline(always)]
+unsafe fn write_exit_frame(
+    core: usize,
+    frame: esp_hal::xtensa_lx_rt::exception::Context,
+) -> *const esp_hal::xtensa_lx_rt::exception::Context {
+    let base = core::ptr::addr_of_mut!(CORE_EXIT_FRAME) as *mut AlignedExitFrame;
+    let ptr = (*base.add(core)).0.as_mut_ptr();
+    ptr.write(frame);
+    ptr as *const _
+}
+
+#[inline(always)]
+unsafe fn exit_frame_mut(
+    core: usize,
+) -> &'static mut esp_hal::xtensa_lx_rt::exception::Context {
+    let base = core::ptr::addr_of_mut!(CORE_EXIT_FRAME) as *mut AlignedExitFrame;
+    &mut *(*base.add(core)).0.as_mut_ptr()
+}
+
+#[inline(always)]
+unsafe fn exit_frame_ptr(
+    core: usize,
+) -> *const esp_hal::xtensa_lx_rt::exception::Context {
+    let base = core::ptr::addr_of!(CORE_EXIT_FRAME) as *const AlignedExitFrame;
+    (*base.add(core)).0.as_ptr()
+}
+
+#[inline(always)]
+unsafe fn switch_stack_top(core: usize) -> *mut u8 {
+    let base = core::ptr::addr_of_mut!(CORE_SWITCH_STACK) as *mut CoreSwitchStack;
+    (base.add(core) as *mut u8).add(CORE_SWITCH_STACK_LEN)
+}
 
 pub fn set_restart_syscall() {
     let core = core_id();
@@ -215,6 +274,8 @@ pub fn init() {
             current1: IDLE_TID,
             #[cfg(feature = "smp")]
             idle1: IDLE_TID,
+            #[cfg(feature = "smp")]
+            slice_remaining1: QUANTUM_TICKS,
         };
 
         if let Ok(idle) = Task::new(
@@ -316,12 +377,29 @@ fn spawn_inner(
         task.state = TaskState::Blocked;
     }
 
+    #[allow(unused_mut)]
+    let mut wake_core1 = false;
+    let new_prio = task.priority;
+    let can_run_core1 = task.affinity.is_none() || task.affinity == Some(1);
     let inserted = with_sched(|s| {
         s.tasks.insert(tid, task);
         if !start_blocked {
             s.ready.push(tid);
+            #[cfg(feature = "smp")]
+            if can_run_core1 {
+                let c1_prio = s.tasks.get(&s.current1).map(|t| t.priority).unwrap_or(0);
+                if s.current1 == s.idle1 || new_prio > c1_prio {
+                    NEED_RESCHED[1].store(true, Ordering::Relaxed);
+                    wake_core1 = true;
+                }
+            }
         }
     });
+    #[cfg(feature = "smp")]
+    if wake_core1 {
+        core_sync::notify_core1_resched();
+    }
+    let _ = (new_prio, can_run_core1);
     match inserted {
         Some(()) => Ok(tid),
 
@@ -372,9 +450,29 @@ pub fn mark_zombie(code: i32) {
 }
 
 pub fn tick() {
+    #[cfg(feature = "smp")]
+    static SUBTICKS_1HZ: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(0);
+
+    #[allow(unused_mut)]
+    let mut notify_core1 = false;
     let expired = with_sched(|s| {
         if s.slice_remaining > 0 {
             s.slice_remaining -= 1;
+        }
+        #[cfg(feature = "smp")]
+        {
+            if s.slice_remaining1 > 0 {
+                s.slice_remaining1 -= 1;
+            }
+            if s.slice_remaining1 == 0 {
+                s.slice_remaining1 = QUANTUM_TICKS;
+                NEED_RESCHED[1].store(true, Ordering::Relaxed);
+                notify_core1 = true;
+            } else if !s.ready.is_empty() && s.current1 == s.idle1 {
+                NEED_RESCHED[1].store(true, Ordering::Relaxed);
+                notify_core1 = true;
+            }
         }
         s.slice_remaining == 0
     })
@@ -382,6 +480,16 @@ pub fn tick() {
 
     if expired {
         set_need_resched();
+    }
+    #[cfg(feature = "smp")]
+    {
+        let st = SUBTICKS_1HZ.fetch_add(1, Ordering::Relaxed) + 1;
+        if st >= crate::arch::xtensa::timer::TICK_HZ {
+            SUBTICKS_1HZ.store(0, Ordering::Relaxed);
+            core_sync::request_core1_heartbeat();
+        } else if notify_core1 {
+            core_sync::notify_core1_resched();
+        }
     }
 }
 
@@ -413,13 +521,15 @@ pub fn run() -> ! {
             let top = (task.stack_base as usize + task.stack_size) as u32;
             crate::mm::mpu::configure_stack_guard(0, base, top);
 
-            let fp = &task.context.frame as *const _ as u32;
-            target = Some((fp, task.is_user, task.context.frame.A1));
+            let mut frame = task.context.frame;
+            frame.PS |= PS_EXCM_BIT;
+            let fp = unsafe { write_exit_frame(0, frame) as u32 };
+            target = Some((fp, task.is_user, frame.A1));
         }
     }
 
     if let Some((frame_ptr, is_user, sp)) = target {
-        crate::mm::mpu::prepare_world_switch(is_user, sp);
+        crate::mm::mpu::prepare_world_switch(0, is_user, sp);
         unsafe {
             context::resume_task(frame_ptr);
         }
@@ -430,6 +540,7 @@ pub fn run() -> ! {
     }
 }
 
+#[link_section = ".rwtext"]
 fn idle_entry(_arg: usize) {
     loop {
         unsafe {
@@ -463,6 +574,131 @@ fn core_id() -> usize {
     }
 }
 
+/// Vacates the outgoing task's stack onto `CORE_SWITCH_STACK[core]` while `SCHED`
+/// is still locked, runs `complete_switch_on_core_stack` (which unlocks `SCHED`
+/// and evaluates pending signals on `CORE_EXIT_FRAME[core]`), and enters the
+/// incoming task via `restore_context` + `rfe`.
+#[unsafe(naked)]
+#[link_section = ".rwtext"]
+unsafe extern "C" fn switch_off_stack_and_rfe(
+    core: usize,
+    stack_top: *mut u8,
+    complete_fn: unsafe extern "C" fn(usize) -> *const esp_hal::xtensa_lx_rt::exception::Context,
+    restore_fn: unsafe extern "C" fn(),
+) -> ! {
+    core::arch::naked_asm!(
+        "entry  a1, 32",
+        "mov    a7, a5",
+        "movi   a8, 1",
+        "rsr.windowbase a9",
+        "ssl    a9",
+        "sll    a8, a8",
+        "wsr.windowstart a8",
+        "rsync",
+        "addi   a6, a3, -64",
+        "addi   a8, a3, -16",
+        "s32i   a8, a6, 4",
+        "addi   a1, a6, 16",
+        "mov    a10, a2",
+        "callx8 a4",
+        "mov    a1, a10",
+        "movi   a8, 1",
+        "rsr.windowbase a9",
+        "ssl    a9",
+        "sll    a8, a8",
+        "wsr.windowstart a8",
+        "rsync",
+        "mov    a0, a7",
+        "callx0 a0",
+        "l32i   a0, a1, 4",
+        "wsr    a0, PS",
+        "l32i   a0, a1, 0",
+        "wsr    a0, EPC1",
+        "rsync",
+        "l32i   a0, a1, 8",
+        "l32i   a1, a1, 12",
+        "rsync",
+        "rfe",
+    );
+}
+
+unsafe extern "C" fn complete_switch_on_core_stack(
+    core: usize,
+) -> *const esp_hal::xtensa_lx_rt::exception::Context {
+    SCHED.force_unlock();
+
+    loop {
+        let frame_ref = exit_frame_mut(core);
+        let _ = crate::scheduler::process::check_signals(frame_ref);
+        if !need_resched() {
+            break;
+        }
+        clear_need_resched();
+
+        let mut guard = SCHED.lock();
+        if let Some(s) = guard.as_mut() {
+            #[cfg(feature = "smp")]
+            let cur = if core == 1 { s.current1 } else { s.current };
+            #[cfg(not(feature = "smp"))]
+            let cur = s.current;
+
+            s.reap_zombies_except(cur);
+
+            #[cfg(feature = "smp")]
+            let next = if core == 1 {
+                policy::next_ready(s, 1).unwrap_or(s.idle1)
+            } else {
+                policy::next_ready(s, 0).unwrap_or(s.idle)
+            };
+            #[cfg(not(feature = "smp"))]
+            let next = policy::next_ready(s, 0).unwrap_or(s.idle);
+
+            if let Some(t) = s.tasks.get_mut(&next) {
+                t.state = TaskState::Running;
+            }
+            #[cfg(feature = "smp")]
+            if core == 1 {
+                s.current1 = next;
+                s.slice_remaining1 = QUANTUM_TICKS;
+            } else {
+                s.current = next;
+                s.slice_remaining = QUANTUM_TICKS;
+            }
+            #[cfg(not(feature = "smp"))]
+            {
+                s.current = next;
+                s.slice_remaining = QUANTUM_TICKS;
+            }
+            if let Some(next_task) = s.tasks.get(&next) {
+                let _ = write_exit_frame(core, next_task.context.frame);
+            }
+        }
+    }
+
+    let frame_ref = exit_frame_mut(core);
+    frame_ref.PS |= PS_EXCM_BIT;
+    let next_sp = frame_ref.A1;
+
+    {
+        let mut guard = SCHED.lock();
+        if let Some(s) = guard.as_mut() {
+            #[cfg(feature = "smp")]
+            let cur = if core == 1 { s.current1 } else { s.current };
+            #[cfg(not(feature = "smp"))]
+            let cur = s.current;
+
+            if let Some(t) = s.tasks.get(&cur) {
+                let base = t.stack_base as u32;
+                let top = (t.stack_base as usize + t.stack_size) as u32;
+                crate::mm::mpu::configure_stack_guard(core, base, top);
+                crate::mm::mpu::prepare_world_switch(core, t.is_user, next_sp);
+            }
+        }
+    }
+
+    exit_frame_ptr(core)
+}
+
 pub fn preempt_switch(save_frame: &mut esp_hal::xtensa_lx_rt::exception::Context) {
     clear_need_resched();
 
@@ -478,6 +714,10 @@ pub fn preempt_switch(save_frame: &mut esp_hal::xtensa_lx_rt::exception::Context
             let cur = s.current;
 
             s.reap_zombies_except(cur);
+
+            if let Some(t) = s.tasks.get_mut(&cur) {
+                t.context.frame = *save_frame;
+            }
 
             let still_running = s
                 .tasks
@@ -503,10 +743,6 @@ pub fn preempt_switch(save_frame: &mut esp_hal::xtensa_lx_rt::exception::Context
                 }
             }
 
-            if let Some(t) = s.tasks.get_mut(&cur) {
-                t.context.frame = *save_frame;
-            }
-
             #[cfg(feature = "smp")]
             let next = if core == 1 {
                 policy::next_ready(s, 1).unwrap_or(s.idle1)
@@ -524,6 +760,7 @@ pub fn preempt_switch(save_frame: &mut esp_hal::xtensa_lx_rt::exception::Context
             {
                 if core == 1 {
                     s.current1 = next;
+                    s.slice_remaining1 = QUANTUM_TICKS;
                 } else {
                     s.current = next;
                     s.slice_remaining = QUANTUM_TICKS;
@@ -536,13 +773,26 @@ pub fn preempt_switch(save_frame: &mut esp_hal::xtensa_lx_rt::exception::Context
             }
 
             let next_task = s.tasks.get(&next).unwrap();
-            let base = next_task.stack_base as u32;
-            let top = (next_task.stack_base as usize + next_task.stack_size) as u32;
-            crate::mm::mpu::configure_stack_guard(core, base, top);
-
-            if next != cur {
-                *save_frame = next_task.context.frame;
-                crate::mm::mpu::prepare_world_switch(next_task.is_user, next_task.context.frame.A1);
+            if next == cur {
+                let base = next_task.stack_base as u32;
+                let top = (next_task.stack_base as usize + next_task.stack_size) as u32;
+                crate::mm::mpu::configure_stack_guard(core, base, top);
+            } else {
+                let next_frame = next_task.context.frame;
+                unsafe {
+                    let _ = write_exit_frame(core, next_frame);
+                }
+                let _ = crate::mm::mpu::pause_stack_guard(core);
+                core::mem::forget(guard);
+                let stack_top = unsafe { switch_stack_top(core) };
+                unsafe {
+                    switch_off_stack_and_rfe(
+                        core,
+                        stack_top,
+                        complete_switch_on_core_stack,
+                        restore_context,
+                    );
+                }
             }
         }
     }
@@ -587,7 +837,7 @@ pub fn spawn_core1(
 pub fn run_secondary() -> ! {
     let _prev = interrupts::disable();
 
-    let mut target: Option<u32> = None;
+    let mut target: Option<(u32, bool, u32)> = None;
     {
         let mut guard = SCHED.lock();
         if let Some(s) = guard.as_mut() {
@@ -596,15 +846,20 @@ pub fn run_secondary() -> ! {
                 t.state = TaskState::Running;
             }
             s.current1 = first;
+            s.slice_remaining1 = QUANTUM_TICKS;
             let task = s.tasks.get(&first).unwrap();
             let base = task.stack_base as u32;
             let top = (task.stack_base as usize + task.stack_size) as u32;
             crate::mm::mpu::configure_stack_guard(1, base, top);
-            target = Some(&task.context.frame as *const _ as u32);
+            let mut frame = task.context.frame;
+            frame.PS |= PS_EXCM_BIT;
+            let fp = unsafe { write_exit_frame(1, frame) as u32 };
+            target = Some((fp, task.is_user, frame.A1));
         }
     }
 
-    if let Some(next_sp) = target {
+    if let Some((next_sp, is_user, sp)) = target {
+        crate::mm::mpu::prepare_world_switch(1, is_user, sp);
         unsafe {
             context::resume_task(next_sp);
         }
@@ -703,12 +958,35 @@ pub fn block_current_noswitch() {
 }
 
 pub fn unblock_task(tid: Tid) {
+    #[allow(unused_mut)]
+    let mut wake_core1 = false;
     with_sched(|s| {
+        #[allow(unused_assignments)]
+        let mut target_info: Option<(u8, bool)> = None;
         if let Some(t) = s.tasks.get_mut(&tid) {
             if t.state == TaskState::Blocked {
                 t.state = TaskState::Ready;
                 s.ready.push(tid);
+                target_info = Some((
+                    t.priority,
+                    t.affinity.is_none() || t.affinity == Some(1),
+                ));
             }
         }
+        #[cfg(feature = "smp")]
+        if let Some((prio, can_run_core1)) = target_info {
+            if can_run_core1 {
+                let c1_prio = s.tasks.get(&s.current1).map(|t| t.priority).unwrap_or(0);
+                if s.current1 == s.idle1 || prio > c1_prio {
+                    NEED_RESCHED[1].store(true, Ordering::Relaxed);
+                    wake_core1 = true;
+                }
+            }
+        }
+        let _ = target_info;
     });
+    #[cfg(feature = "smp")]
+    if wake_core1 {
+        core_sync::notify_core1_resched();
+    }
 }

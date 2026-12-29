@@ -352,7 +352,7 @@ fn main() -> ! {
             scheduler::core_sync::worker_entry,
             0,
             layout::DEFAULT_STACK_SIZE,
-            PRIO_DEFAULT,
+            1,
         );
         scheduler::core_sync::start_secondary_core(peripherals.CPU_CTRL);
     }

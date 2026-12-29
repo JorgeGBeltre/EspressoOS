@@ -839,7 +839,8 @@ pub fn check_signals(save_frame: &mut esp_hal::xtensa_lx_rt::exception::Context)
     if handler == 0 {
         if sig == 9 || sig == 2 || sig == 15 {
             drop(pt);
-            super::exit(-(sig as i32));
+            terminate_current_on_fault(-(sig as i32));
+            return true;
         }
         return false;
     }

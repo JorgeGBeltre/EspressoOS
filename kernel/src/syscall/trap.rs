@@ -27,11 +27,10 @@ unsafe extern "C" fn __exception(cause: ExceptionCause, save_frame: &mut Context
             save_frame.PC = save_frame.PC.wrapping_add(SYSCALL_INSN_LEN);
         }
 
+        let _ = crate::scheduler::process::check_signals(save_frame);
         if crate::scheduler::need_resched() {
             crate::scheduler::preempt_switch(save_frame);
         }
-
-        let _ = crate::scheduler::process::check_signals(save_frame);
         return;
     }
 

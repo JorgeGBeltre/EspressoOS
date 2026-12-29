@@ -233,10 +233,7 @@ pub fn slot_data(idx: SlotIndex) -> *mut u8 {
 }
 
 pub fn sync_caches() {
-    unsafe {
-        Cache_WriteBack_All();
-        Cache_Invalidate_ICache_All();
-    }
+    crate::drivers::flash::sync_caches_exclusive();
 }
 
 core::arch::global_asm!(

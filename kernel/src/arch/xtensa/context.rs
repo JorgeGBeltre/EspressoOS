@@ -11,6 +11,7 @@ pub struct Context {
 
 const STACK_ALIGN_MASK: usize = 0xF;
 
+const PS_EXCM: u32 = 1 << 4;
 const PS_UM: u32 = 1 << 5;
 const PS_WOE: u32 = 1 << 18;
 const PS_CALLINC1: u32 = 1 << 16;
@@ -22,9 +23,9 @@ pub fn init_task_stack(stack_top: *mut u8, entry: fn(usize), arg: usize, is_user
     let mut frame = ExceptionContext::default();
     frame.PC = entry as usize as u32;
     frame.PS = if is_user {
-        PS_UM | PS_WOE | PS_CALLINC1
+        PS_UM | PS_EXCM | PS_WOE | PS_CALLINC1
     } else {
-        PS_WOE | PS_CALLINC1
+        PS_EXCM | PS_WOE | PS_CALLINC1
     };
     frame.A0 = 0;
     frame.A1 = top;

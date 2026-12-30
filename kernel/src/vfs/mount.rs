@@ -238,6 +238,9 @@ fn resolve_inner(path: &str, follow_leaf: bool) -> KResult<Arc<dyn Inode>> {
         let mut restarted = false;
 
         for i in mount_len..comp_refs.len() {
+            if node.kind() == InodeKind::Dir {
+                super::check_inode_perm(&node, 0o1)?;
+            }
             node = node.lookup(comp_refs[i])?;
             let is_last = i + 1 == comp_refs.len();
             if node.kind() == InodeKind::Symlink && (!is_last || follow_leaf) {

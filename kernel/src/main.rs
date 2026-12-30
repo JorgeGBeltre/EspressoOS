@@ -113,7 +113,7 @@ fn main() -> ! {
     }
 
     drivers::power::init(peripherals.LPWR);
-    drivers::watchdog::init();
+    drivers::watchdog::init(peripherals.TIMG1);
     drivers::device::init();
 
     if let Err(e) = drivers::uart::init() {
@@ -473,8 +473,14 @@ fn sleep_ms(ms: u64) {
     let inicio = arch::xtensa::timer::uptime_ms();
     while arch::xtensa::timer::uptime_ms().saturating_sub(inicio) < ms {
         session::poll_uart_signals();
-        scheduler::yield_now();
+        let elapsed = arch::xtensa::timer::uptime_ms().saturating_sub(inicio);
+        let rem = ms.saturating_sub(elapsed);
+        if rem == 0 {
+            break;
+        }
+        scheduler::sleep_ms(rem.min(50));
     }
+    session::poll_uart_signals();
 }
 
 /// Whether the file open at `fd` is byte-for-byte `want`, read from wherever its
@@ -981,6 +987,10 @@ fn init_etc_files() {
         println!(
             "[kernel] WARNING: /etc/passwd exists and overrides the compiled SSH credential; \
              'rm /etc/passwd' to fall back to it"
+        );
+    } else {
+        println!(
+            "[kernel] NOTICE: /etc/passwd absent; didactic bootstrap SSH ('youareme') and port 3300 OTA active"
         );
     }
     if vfs::mount::resolve("/etc/authorized_keys").is_ok() {

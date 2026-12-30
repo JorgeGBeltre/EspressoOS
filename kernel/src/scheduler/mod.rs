@@ -115,6 +115,12 @@ static SCHED: Mutex<Option<Scheduler>> = Mutex::new(None);
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
+static SCHED_RUNNING: AtomicBool = AtomicBool::new(false);
+
+pub fn is_running() -> bool {
+    SCHED_RUNNING.load(Ordering::Acquire)
+}
+
 static NEED_RESCHED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
 static RESTART_SYSCALL: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
@@ -414,6 +420,57 @@ pub fn yield_now() {
     );
 }
 
+/// Puts the current task into `TaskState::Blocked` until `uptime_ms() >= now + ms`
+/// (woken by the `100 Hz` `SYSTIMER` tick ISR or early `unblock_task` on signals),
+/// allowing the `idle` task (`waiti 0`) and lower-priority (`nice > 0`) tasks to run.
+pub fn sleep_ms(ms: u64) {
+    if ms == 0 {
+        if is_running() {
+            yield_now();
+        }
+        return;
+    }
+    if !is_running() {
+        let start = crate::arch::xtensa::timer::uptime_ms();
+        while crate::arch::xtensa::timer::uptime_ms().saturating_sub(start) < ms {
+            core::hint::spin_loop();
+        }
+        return;
+    }
+    let deadline = crate::arch::xtensa::timer::uptime_ms().saturating_add(ms);
+    let blocked = with_sched(|s| {
+        #[cfg(feature = "smp")]
+        let cur = if core_id() == 1 {
+            s.current1
+        } else {
+            s.current
+        };
+        #[cfg(not(feature = "smp"))]
+        let cur = s.current;
+
+        #[cfg(feature = "smp")]
+        let is_idle = cur == s.idle || cur == s.idle1;
+        #[cfg(not(feature = "smp"))]
+        let is_idle = cur == s.idle;
+
+        if is_idle {
+            return false;
+        }
+        if let Some(t) = s.tasks.get_mut(&cur) {
+            t.wake_deadline_ms = Some(deadline);
+            t.state = TaskState::Blocked;
+        }
+        s.ready.retain(|x| *x != cur);
+        true
+    })
+    .unwrap_or(false);
+
+    if blocked {
+        set_need_resched();
+        yield_now();
+    }
+}
+
 pub fn exit(code: i32) -> ! {
     mark_zombie(code);
 
@@ -456,10 +513,44 @@ pub fn tick() {
 
     #[allow(unused_mut)]
     let mut notify_core1 = false;
+    let now_ms = crate::arch::xtensa::timer::uptime_ms();
     let expired = with_sched(|s| {
+        let mut woke_prio0: u8 = 0;
+        #[allow(unused_mut)]
+        let mut woke_core1 = false;
+        for (&tid, t) in s.tasks.iter_mut() {
+            if t.state == TaskState::Blocked {
+                if let Some(dl) = t.wake_deadline_ms {
+                    if now_ms >= dl {
+                        t.wake_deadline_ms = None;
+                        t.state = TaskState::Ready;
+                        if !s.ready.contains(&tid) {
+                            s.ready.push(tid);
+                        }
+                        if t.affinity.is_none() || t.affinity == Some(0) {
+                            if t.priority > woke_prio0 {
+                                woke_prio0 = t.priority;
+                            }
+                        }
+                        if t.affinity.is_none() || t.affinity == Some(1) {
+                            woke_core1 = true;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = woke_core1;
+
         if s.slice_remaining > 0 {
             s.slice_remaining -= 1;
         }
+        let cur0_prio = s.tasks.get(&s.current).map(|t| t.priority).unwrap_or(0);
+        let preempt_core0 = s.slice_remaining == 0
+            || (woke_prio0 > 0 && (s.current == s.idle || woke_prio0 > cur0_prio));
+        if s.slice_remaining == 0 {
+            s.slice_remaining = QUANTUM_TICKS;
+        }
+
         #[cfg(feature = "smp")]
         {
             if s.slice_remaining1 > 0 {
@@ -469,12 +560,12 @@ pub fn tick() {
                 s.slice_remaining1 = QUANTUM_TICKS;
                 NEED_RESCHED[1].store(true, Ordering::Relaxed);
                 notify_core1 = true;
-            } else if !s.ready.is_empty() && s.current1 == s.idle1 {
+            } else if (!s.ready.is_empty() && s.current1 == s.idle1) || woke_core1 {
                 NEED_RESCHED[1].store(true, Ordering::Relaxed);
                 notify_core1 = true;
             }
         }
-        s.slice_remaining == 0
+        preempt_core0
     })
     .unwrap_or(false);
 
@@ -506,6 +597,7 @@ pub fn current() -> Tid {
 
 pub fn run() -> ! {
     let _prev = interrupts::disable();
+    SCHED_RUNNING.store(true, Ordering::Release);
     let mut target: Option<(u32, bool, u32)> = None;
     {
         let mut guard = SCHED.lock();
@@ -965,8 +1057,11 @@ pub fn unblock_task(tid: Tid) {
         let mut target_info: Option<(u8, bool)> = None;
         if let Some(t) = s.tasks.get_mut(&tid) {
             if t.state == TaskState::Blocked {
+                t.wake_deadline_ms = None;
                 t.state = TaskState::Ready;
-                s.ready.push(tid);
+                if !s.ready.contains(&tid) {
+                    s.ready.push(tid);
+                }
                 target_info = Some((
                     t.priority,
                     t.affinity.is_none() || t.affinity == Some(1),

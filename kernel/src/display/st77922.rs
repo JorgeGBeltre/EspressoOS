@@ -198,7 +198,7 @@ mod driver {
 
         /// Releases the PSRAM framebuffer and turns off the backlight when degrading to Serial fallback.
         pub fn shutdown_to_serial_fallback(&mut self) {
-            self.hal.finish_in_flight();
+            let _ = self.hal.finish_in_flight();
             self.hal.set_backlight(false);
             self.fb = None;
             self.initialized = false;
@@ -226,7 +226,7 @@ mod driver {
                     |dst| dst.fill(0),
                 )?;
             }
-            self.hal.finish_in_flight();
+            self.hal.finish_in_flight()?;
             Ok(())
         }
     }
@@ -319,7 +319,7 @@ mod driver {
                     )
                 };
                 if let Err(e) = enqueue_res {
-                    self.hal.finish_in_flight();
+                    let _ = self.hal.finish_in_flight();
                     return Err(e);
                 }
 
@@ -328,7 +328,7 @@ mod driver {
                 }
             }
 
-            self.hal.finish_in_flight();
+            self.hal.finish_in_flight()?;
             Ok(())
         }
 

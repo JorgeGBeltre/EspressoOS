@@ -469,6 +469,73 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(end_cur, good_len)
         self.assertEqual(m.read(2, 0, 100), b"safe")
 
+    def test_power_loss_torn_tail_compaction_prevents_nor_write_corruption(self):
+        # Verify kernel/src/fs/espfs/mod.rs performs dirty-tail detection + compaction in load()
+        import os
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        with open(os.path.join(repo_root, "kernel", "src", "fs", "espfs", "mod.rs"), "r", encoding="utf-8") as fh:
+            espfs_src = fh.read()
+        self.assertIn("has_dirty_tail", espfs_src)
+
+        # Simulate real NOR flash physics: erased = 0xFF, write = bitwise AND (1 -> 0 only).
+        half_size = 512
+        half_a = bytearray(b"\xff" * half_size)
+        half_b = bytearray(b"\xff" * half_size)
+
+        def nor_write(half_buf: bytearray, off: int, data: bytes) -> None:
+            for idx, b in enumerate(data):
+                half_buf[off + idx] &= b
+
+        lb = LogBuilder()
+        lb.emit(MK_FILE, enc_mk(2, ROOT_INO, b"keep.txt"))
+        lb.emit(WRITE, enc_write(2, 0, b"before-cut"))
+        nor_write(half_a, 0, bytes(lb.buf))
+        clean_end = len(lb.buf)
+
+        # Power loss halfway through writing a larger record leaves non-0xFF dirty bytes (0-bits)
+        # across bytes 0..24 at clean_end, while its incomplete payload fails CRC on replay.
+        torn = bytearray(encode_record(WRITE, lb.seq, enc_write(2, 10, b"\x00" * 16)))
+        nor_write(half_a, clean_end, bytes(torn[:24]))  # truncated mid-payload -> CRC mismatch
+
+        # 1. Prove the bug without dirty-tail compaction: appending over dirty NOR bytes corrupts new record!
+        unrecovered = bytearray(half_a)
+        m_bad = FsModel(bytes(unrecovered))
+        cur_bad = m_bad.replay(0, half_size)
+        self.assertEqual(cur_bad, clean_end)
+        post_rec = encode_record(MK_FILE, m_bad.next_seq, enc_mk(4, ROOT_INO, b"after.txt"))
+        nor_write(unrecovered, cur_bad, post_rec)
+        m_reboot_bad = FsModel(bytes(unrecovered))
+        m_reboot_bad.replay(0, half_size)
+        self.assertNotIn("after.txt", m_reboot_bad.nodes[ROOT_INO].children)
+
+        # 2. Prove dirty-tail detection + compaction to half_b recovers clean NOR invariant:
+        m_load = FsModel(bytes(half_a))
+        cur = m_load.replay(0, half_size)
+        has_dirty = any(b != 0xFF for b in half_a[cur:half_size])
+        self.assertTrue(has_dirty)
+
+        # Compact live prefix into freshly erased half_b (0xFF)
+        compacted = LogBuilder()
+        for name, cino in sorted(m_load.nodes[ROOT_INO].children.items()):
+            node = m_load.nodes[cino]
+            compacted.emit(MK_FILE if node.kind == "file" else MK_DIR, enc_mk(cino, ROOT_INO, name.encode()))
+            if node.kind == "file" and node.size > 0:
+                compacted.emit(WRITE, enc_write(cino, 0, m_load.read(cino, 0, node.size)))
+        nor_write(half_b, 0, bytes(compacted.buf))
+        new_cur = len(compacted.buf)
+        self.assertTrue(all(b == 0xFF for b in half_b[new_cur:half_size]))
+
+        # Subsequent post-recovery write lands on clean 0xFF flash and survives next reboot!
+        post_rec_ok = encode_record(MK_FILE, compacted.seq, enc_mk(4, ROOT_INO, b"after.txt"))
+        post_data_ok = encode_record(WRITE, compacted.seq + 1, enc_write(4, 0, b"after-cut-ok"))
+        nor_write(half_b, new_cur, post_rec_ok)
+        nor_write(half_b, new_cur + len(post_rec_ok), post_data_ok)
+
+        m_reboot_ok = FsModel(bytes(half_b))
+        m_reboot_ok.replay(0, half_size)
+        self.assertEqual(m_reboot_ok.read(2, 0, 100), b"before-cut")
+        self.assertEqual(m_reboot_ok.read(4, 0, 100), b"after-cut-ok")
+
     def test_erased_region_is_empty_log(self):
         buf = b"\xff" * 256
         m = FsModel(buf)

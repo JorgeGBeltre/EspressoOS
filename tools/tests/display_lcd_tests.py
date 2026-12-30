@@ -488,6 +488,25 @@ class DisplayArchitectureSafetyAndDocsTests(unittest.TestCase):
         self.assertIn("GPIO41", hw_doc)
         self.assertIn("ST77922", arch_doc)
 
+    def test_display_irq_freedom_dma_timeout_and_ci_coverage(self) -> None:
+        mod_src = _read_repo("kernel/src/display/mod.rs")
+        hal_src = _read_repo("kernel/src/display/hal.rs")
+        ci_src = _read_repo(".github/workflows/ci.yml")
+
+        # display/mod.rs must not hold the interrupt-disabling arch::xtensa::sync::Mutex
+        self.assertNotIn("sync::Mutex", mod_src)
+        self.assertIn("TaskMutex", mod_src)
+        self.assertIn("BOOT_DISPLAY.lock().take()", mod_src)
+
+        # hal.rs must bound GDMA waits via is_done() + DMA_WAIT_TIMEOUT_US + transfer.cancel()
+        self.assertIn("DMA_WAIT_TIMEOUT_US", hal_src)
+        self.assertIn("transfer.is_done()", hal_src)
+        self.assertIn("transfer.cancel()", hal_src)
+
+        # CI must compile board-es3c35p and display-sim-fail
+        self.assertIn("board-es3c35p", ci_src)
+        self.assertIn("display-sim-fail", ci_src)
+
 
 if __name__ == "__main__":
     unittest.main()

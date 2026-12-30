@@ -36,6 +36,7 @@ pub struct Task {
     pub exit_code: i32,
     pub is_user: bool,
     pub affinity: Option<usize>,
+    pub wake_deadline_ms: Option<u64>,
 
     pub(super) start_entry: fn(usize),
 
@@ -92,6 +93,7 @@ impl Task {
             exit_code: 0,
             is_user,
             affinity: None,
+            wake_deadline_ms: None,
             start_entry: entry,
             start_arg: arg,
         }))

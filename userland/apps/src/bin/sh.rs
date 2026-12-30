@@ -1224,7 +1224,7 @@ fn read_line(buf: &mut [u8]) -> usize {
         loop {
             let mut c = [0u8; 1];
             if read(0, &mut c) <= 0 {
-                yield_now();
+                libc::sleep_ms(10);
                 continue;
             }
             let ch = c[0];

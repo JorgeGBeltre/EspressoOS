@@ -243,7 +243,7 @@ pub fn sysfs_report() -> String {
 #[cfg(feature = "board-es3c35p")]
 mod runtime {
     use super::*;
-    use crate::arch::xtensa::sync::Mutex;
+    use crate::arch::xtensa::sync::TaskMutex;
     use esp_hal::dma::DmaChannel0;
     use esp_hal::gpio::GpioPin;
     use esp_hal::peripherals::SPI2;
@@ -252,7 +252,11 @@ mod runtime {
     const DISPLAY_STACK_SIZE: usize = 16 * 1024;
     const DISPLAY_REFRESH_MS: u64 = 200;
 
-    static ACTIVE_DISPLAY: Mutex<Option<st77922::St77922Display>> = Mutex::new(None);
+    /// Holds `St77922Display` ONLY during single-threaded early boot (`init_es3c35p` and
+    /// `refresh_boot_frame`) without ever masking CPU interrupts. Once `display_ui_task`
+    /// starts, it takes ownership of `St77922Display` onto its own stack so `render()` and
+    /// `flush()` execute with zero locks held and zero interrupt latency.
+    static BOOT_DISPLAY: TaskMutex<Option<st77922::St77922Display>> = TaskMutex::new(None);
 
     fn record_fallback(err: DisplayError) {
         LAST_ERROR_CODE.store(err as u8, Ordering::Release);
@@ -335,7 +339,7 @@ mod runtime {
         match initial_res {
             Ok(()) => {
                 FRAMES_FLUSHED.fetch_add(1, Ordering::Relaxed);
-                *ACTIVE_DISPLAY.lock() = Some(panel);
+                *BOOT_DISPLAY.lock() = Some(panel);
                 true
             }
             Err(err) => {
@@ -379,7 +383,7 @@ mod runtime {
         }
         let metrics = ui::SystemMetrics::collect();
         let mut composer = ui::UiComposer::new();
-        let mut guard = ACTIVE_DISPLAY.lock();
+        let mut guard = BOOT_DISPLAY.lock();
         if let Some(panel) = guard.as_mut() {
             if let Some(fb) = panel.framebuffer_mut() {
                 composer.render(fb, &metrics);
@@ -446,49 +450,43 @@ mod runtime {
     }
 
     fn display_ui_task(_arg: usize) {
+        let Some(mut panel) = BOOT_DISPLAY.lock().take() else {
+            return;
+        };
         let mut composer = ui::UiComposer::new();
         loop {
             if !is_active() {
                 return;
             }
 
-            // Poll ST7123 capacitive touch (I2C0 0x55) and collect live kernel metrics outside ACTIVE_DISPLAY lock.
+            // Poll ST7123 capacitive touch (I2C0 0x55), render dirty widgets, and flush 16-row
+            // bands via Ping-Pong GDMA with ZERO locks held and CPU interrupts 100% ENABLED.
             poll_touch_st7123();
             let metrics = ui::SystemMetrics::collect();
             let bl_cmd = BACKLIGHT_REQ.swap(0, Ordering::AcqRel);
 
+            if bl_cmd == 1 {
+                panel.set_backlight(false);
+                BACKLIGHT_ON.store(false, Ordering::Release);
+            } else if bl_cmd == 2 {
+                panel.set_backlight(true);
+                BACKLIGHT_ON.store(true, Ordering::Release);
+            }
+
             let mut flush_err: Option<DisplayError> = None;
             let mut did_flush = false;
-            {
-                let mut guard = ACTIVE_DISPLAY.lock();
-                if let Some(panel) = guard.as_mut() {
-                    if bl_cmd == 1 {
-                        panel.set_backlight(false);
-                        BACKLIGHT_ON.store(false, Ordering::Release);
-                    } else if bl_cmd == 2 {
-                        panel.set_backlight(true);
-                        BACKLIGHT_ON.store(true, Ordering::Release);
-                    }
-
-                    if let Some(fb) = panel.framebuffer_mut() {
-                        composer.render(fb, &metrics);
-                        if fb.dirty_mask() != 0 {
-                            match panel.flush() {
-                                Ok(()) => did_flush = true,
-                                Err(e) => flush_err = Some(e),
-                            }
-                        }
+            if let Some(fb) = panel.framebuffer_mut() {
+                composer.render(fb, &metrics);
+                if fb.dirty_mask() != 0 {
+                    match panel.flush() {
+                        Ok(()) => did_flush = true,
+                        Err(e) => flush_err = Some(e),
                     }
                 }
             }
 
             if let Some(err) = flush_err {
-                {
-                    let mut guard = ACTIVE_DISPLAY.lock();
-                    if let Some(mut panel) = guard.take() {
-                        panel.shutdown_to_serial_fallback();
-                    }
-                }
+                panel.shutdown_to_serial_fallback();
                 record_fallback(err);
                 crate::klog::log_msg(&alloc::format!(
                     "Display: runtime flush error ({}); degraded to Serial-only",
@@ -501,11 +499,7 @@ mod runtime {
                 FRAMES_FLUSHED.fetch_add(1, Ordering::Relaxed);
             }
 
-            let start = crate::arch::xtensa::timer::uptime_ms();
-            while crate::arch::xtensa::timer::uptime_ms().saturating_sub(start) < DISPLAY_REFRESH_MS
-            {
-                crate::scheduler::yield_now();
-            }
+            crate::scheduler::sleep_ms(DISPLAY_REFRESH_MS);
         }
     }
 }

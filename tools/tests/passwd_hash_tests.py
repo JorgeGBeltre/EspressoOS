@@ -126,6 +126,23 @@ class PasswdHashFormatTests(unittest.TestCase):
         self.assertIn(f"$s5$000102030405060708090a0b0c0d0e0f${expected_s5}", line_s5)
         self.assertTrue(verify_stored(f"$s5$000102030405060708090a0b0c0d0e0f${expected_s5}", password))
 
+    def test_kernel_default_pbkdf2_rounds_at_least_10000_and_backward_compat(self):
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        with open(os.path.join(repo_root, "kernel", "src", "drivers", "passwd.rs"), "r", encoding="utf-8") as fh:
+            src = fh.read()
+        import re
+        m = re.search(r"pub\s+const\s+PBKDF2_ROUNDS\s*:\s*u32\s*=\s*([0-9_]+)\s*;", src)
+        self.assertIsNotNone(m, "PBKDF2_ROUNDS constant missing")
+        rounds = int(m.group(1).replace("_", ""))
+        self.assertGreaterEqual(rounds, 10_000)
+
+        salt = bytes(range(16))
+        pw = b"espresso-didactic-pass"
+        line_new = make_line("root", pw, salt, rounds)
+        _, field_new = line_new.strip().split(":", 1)
+        self.assertTrue(verify_stored(field_new, pw))
+        self.assertFalse(verify_stored(field_new, b"wrong"))
+
 
 if __name__ == "__main__":
     unittest.main()

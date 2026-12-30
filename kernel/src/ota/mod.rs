@@ -9,6 +9,7 @@ pub mod partition;
 pub use partition::{OtaImgState, OtaSelectEntry, Slot};
 
 pub const ESP_IMAGE_MAGIC: u8 = 0xE9;
+const ESP_CHECKSUM_SEED: u8 = 0xEF;
 
 pub fn active_slot() -> Slot {
     partition::active_slot()
@@ -29,6 +30,74 @@ pub fn validate_header(image: &[u8]) -> KResult<()> {
     if segment_count == 0 || segment_count > 16 {
         return Err(KError::Corrupt);
     }
+    // Extended header chip_id at bytes 12..14: 0x0009 = ESP32-S3
+    let chip_id = u16::from_le_bytes([image[12], image[13]]);
+    if chip_id != 0x0009 {
+        return Err(KError::Corrupt);
+    }
+    Ok(())
+}
+
+/// Validates full ESP-IDF ESP32-S3 firmware image integrity:
+/// 1. 24-byte header (`magic = 0xE9`, `1..=16` segments, `chip_id = 0x0009` ESP32-S3).
+/// 2. Segment table bounds + 16-byte-aligned XOR checksum byte (`0xEF` initial seed).
+/// 3. Trailing 32-byte SHA-256 digest when `hash_appended == 1` (`image[23] == 1`).
+pub fn validate_image(image: &[u8]) -> KResult<()> {
+    validate_header(image)?;
+    let seg_count = image[1] as usize;
+    let hash_appended = image[23] == 1;
+
+    let mut off: usize = 24;
+    let mut xor_cs: u8 = ESP_CHECKSUM_SEED;
+
+    for _ in 0..seg_count {
+        let hdr_end = off.checked_add(8).ok_or(KError::Corrupt)?;
+        if hdr_end > image.len() {
+            return Err(KError::Corrupt);
+        }
+        let seg_len = u32::from_le_bytes([
+            image[off + 4],
+            image[off + 5],
+            image[off + 6],
+            image[off + 7],
+        ]) as usize;
+        off = hdr_end;
+        let data_end = off.checked_add(seg_len).ok_or(KError::Corrupt)?;
+        if data_end > image.len() {
+            return Err(KError::Corrupt);
+        }
+        for &b in &image[off..data_end] {
+            xor_cs ^= b;
+        }
+        off = data_end;
+    }
+
+    let pad_end = off
+        .checked_add(16)
+        .map(|v| (v & !15usize).saturating_sub(1))
+        .ok_or(KError::Corrupt)?;
+    let total_no_hash = pad_end.checked_add(1).ok_or(KError::Corrupt)?;
+    if total_no_hash > image.len() {
+        return Err(KError::Corrupt);
+    }
+    if image[pad_end] != xor_cs {
+        return Err(KError::Corrupt);
+    }
+
+    if hash_appended {
+        let with_sha = total_no_hash.checked_add(32).ok_or(KError::Corrupt)?;
+        if image.len() != with_sha {
+            return Err(KError::Corrupt);
+        }
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(&image[..total_no_hash]);
+        if digest.as_slice() != &image[total_no_hash..with_sha] {
+            return Err(KError::Corrupt);
+        }
+    } else if image.len() != total_no_hash {
+        return Err(KError::Corrupt);
+    }
+
     Ok(())
 }
 
@@ -139,21 +208,53 @@ pub fn apply_image(image: &[u8]) -> KResult<Slot> {
 
 const MAX_IMAGE: usize = layout::OTA0_SIZE as usize;
 
+/// Committed, integrity-verified image ready for `ota apply`.
 static RX_IMAGE: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+/// Transient in-flight receive buffer so aborted/invalid connections never clobber `RX_IMAGE`.
+static RX_STAGING: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 
 pub fn rx_begin() {
-    *RX_IMAGE.lock() = Some(Vec::new());
+    *RX_STAGING.lock() = Some(Vec::new());
 }
 
 pub fn rx_push(data: &[u8]) -> KResult<usize> {
-    let mut g = RX_IMAGE.lock();
+    if data.is_empty() {
+        return Ok(rx_staging_len());
+    }
+    let mut g = RX_STAGING.lock();
     let buf = g.get_or_insert_with(Vec::new);
+    if buf.is_empty() && data[0] != ESP_IMAGE_MAGIC {
+        return Err(KError::Corrupt);
+    }
     if buf.len().saturating_add(data.len()) > MAX_IMAGE {
         return Err(KError::NoSpace);
     }
     buf.try_reserve(data.len()).map_err(|_| KError::NoMem)?;
+    let prev_len = buf.len();
     buf.extend_from_slice(data);
+    if prev_len < 24 && buf.len() >= 24 {
+        validate_header(&buf[..24])?;
+    }
     Ok(buf.len())
+}
+
+pub fn rx_staging_len() -> usize {
+    RX_STAGING.lock().as_ref().map(|b| b.len()).unwrap_or(0)
+}
+
+pub fn rx_abort_staging() {
+    *RX_STAGING.lock() = None;
+}
+
+/// Verifies full ESP-IDF segment XOR + SHA-256 integrity of `RX_STAGING` before promoting
+/// it to `RX_IMAGE`. Invalid or truncated transfers are discarded without touching any
+/// previously validated `RX_IMAGE`.
+pub fn rx_commit() -> KResult<usize> {
+    let candidate = RX_STAGING.lock().take().ok_or(KError::NotFound)?;
+    validate_image(&candidate)?;
+    let len = candidate.len();
+    *RX_IMAGE.lock() = Some(candidate);
+    Ok(len)
 }
 
 pub fn rx_len() -> usize {
@@ -161,15 +262,13 @@ pub fn rx_len() -> usize {
 }
 
 pub fn rx_clear() {
+    *RX_STAGING.lock() = None;
     *RX_IMAGE.lock() = None;
 }
 
 pub fn apply_buffered() -> KResult<Slot> {
     let image = RX_IMAGE.lock().take().ok_or(KError::NotFound)?;
-    if image.is_empty() {
-        return Err(KError::Corrupt);
-    }
-    validate_header(&image)?;
+    validate_image(&image)?;
     apply_image(&image)
 }
 

@@ -174,12 +174,12 @@ fn table_of(tables: &mut BTreeMap<Pid, FdTable>, pid: Pid) -> KResult<&mut FdTab
     tables.get_mut(&pid).ok_or(KError::BadFd)
 }
 
-fn check_dir_write_perm(parent: &Arc<dyn Inode>) -> KResult<()> {
+pub(crate) fn check_inode_perm(inode: &Arc<dyn Inode>, required_bits: u16) -> KResult<()> {
     let (uid, _) = crate::scheduler::process::caller_creds();
     if uid == 0 {
         return Ok(());
     }
-    let meta = parent.meta();
+    let meta = inode.meta();
     let shift = if uid == meta.uid {
         6
     } else if crate::scheduler::process::caller_in_group(meta.gid) {
@@ -188,10 +188,14 @@ fn check_dir_write_perm(parent: &Arc<dyn Inode>) -> KResult<()> {
         0
     };
     let bits = (meta.mode >> shift) & 0o7;
-    if (bits & 0o3) != 0o3 {
+    if (bits & required_bits) != required_bits {
         return Err(KError::PermissionDenied);
     }
     Ok(())
+}
+
+fn check_dir_write_perm(parent: &Arc<dyn Inode>) -> KResult<()> {
+    check_inode_perm(parent, 0o3)
 }
 
 fn create_path(path: &str, kind: InodeKind) -> KResult<Arc<dyn Inode>> {
@@ -495,6 +499,7 @@ pub fn readdir(path: &str) -> KResult<Vec<DirEntry>> {
     if dir.kind() != InodeKind::Dir {
         return Err(KError::NotADirectory);
     }
+    check_inode_perm(&dir, 0o4)?;
     let mut out = Vec::new();
     let mut index: usize = 0;
     loop {

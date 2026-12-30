@@ -42,6 +42,8 @@ pub const DMA_BAND_BYTES: usize = LCD_WIDTH * BAND_ROWS * 2;
 pub const DMA_TOTAL_BYTES: usize = DMA_BAND_BYTES * 2;
 /// GDMA descriptors per half buffer (`ceil(10,240 / 4,092) = 3`).
 pub const DMA_DESC_PER_BUF: usize = (DMA_BAND_BYTES + 4091) / 4092;
+/// Bounded GDMA completion timeout (`50 ms` = ~100x the `0.52 ms` wire duration of a 16-row QSPI band).
+pub const DMA_WAIT_TIMEOUT_US: u64 = 50_000;
 
 #[cfg(feature = "board-es3c35p")]
 mod hw {
@@ -177,13 +179,38 @@ mod hw {
             }
         }
 
-        /// Waits for any in-flight QSPI GDMA transfer to complete and reclaims `SpiDma` + `DmaTxBuf`.
-        pub fn finish_in_flight(&mut self) {
+        fn wait_transfer_bounded(
+            mut transfer: SpiDmaTransfer<'static, Blocking, DmaTxBuf>,
+        ) -> (SpiDma<'static, Blocking>, DmaTxBuf, Result<(), DisplayError>) {
+            let start = esp_hal::time::now();
+            let mut timed_out = false;
+            while !transfer.is_done() {
+                if (esp_hal::time::now() - start).to_micros() >= DMA_WAIT_TIMEOUT_US {
+                    transfer.cancel();
+                    timed_out = true;
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            let (spi, buf) = transfer.wait();
+            let res = if timed_out {
+                Err(DisplayError::TransferFailed)
+            } else {
+                Ok(())
+            };
+            (spi, buf, res)
+        }
+
+        /// Waits up to `DMA_WAIT_TIMEOUT_US` (`50 ms`) for any in-flight QSPI GDMA transfer to
+        /// finish, cancelling and returning `DisplayError::TransferFailed` if DMA stalls.
+        pub fn finish_in_flight(&mut self) -> Result<(), DisplayError> {
             if let Some(transfer) = self.in_flight.take() {
-                let (spi, buf) = transfer.wait();
+                let (spi, buf, res) = Self::wait_transfer_bounded(transfer);
                 self.spi = Some(spi);
                 self.return_free_buf(buf);
+                return res;
             }
+            Ok(())
         }
 
         pub fn set_backlight(&mut self, enabled: bool) {
@@ -220,7 +247,7 @@ mod hw {
 
         /// Sends a Sitronix ST77922 register command synchronously (`0x02` 1-bit cmd + `0x00_REG_00` 24-bit addr + 1-bit params).
         pub fn write_cmd(&mut self, reg: u8, params: &[u8]) -> Result<(), DisplayError> {
-            self.finish_in_flight();
+            self.finish_in_flight()?;
 
             let (Some(spi), Some(mut buf)) = (self.spi.take(), self.take_free_buf()) else {
                 return Err(DisplayError::DmaBuffer);
@@ -246,10 +273,10 @@ mod hw {
                 buf,
             ) {
                 Ok(transfer) => {
-                    let (spi, buf) = transfer.wait();
+                    let (spi, buf, res) = Self::wait_transfer_bounded(transfer);
                     self.spi = Some(spi);
                     self.return_free_buf(buf);
-                    Ok(())
+                    res
                 }
                 Err((_, spi, buf)) => {
                     self.spi = Some(spi);
@@ -291,8 +318,11 @@ mod hw {
             buf.set_length(byte_len);
             fill_fn(&mut buf.as_mut_slice()[..byte_len]);
 
-            // Now wait for the previous GDMA transfer to complete, set CASET/RASET, and launch this buffer.
-            self.finish_in_flight();
+            // Now wait (bounded <= 50 ms) for the previous GDMA transfer to complete, set CASET/RASET, and launch this buffer.
+            if let Err(e) = self.finish_in_flight() {
+                self.return_free_buf(buf);
+                return Err(e);
+            }
 
             let caset = [
                 (x0 >> 8) as u8,

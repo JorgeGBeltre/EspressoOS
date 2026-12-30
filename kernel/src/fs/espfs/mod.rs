@@ -2,7 +2,7 @@
 
 mod wire;
 
-use crate::arch::xtensa::sync::Mutex;
+use crate::arch::xtensa::sync::TaskMutex;
 use crate::drivers::flash;
 use crate::prelude::*;
 use crate::vfs::inode::{
@@ -573,9 +573,14 @@ impl FsState {
         let dend = dbase + self.geom.half_size;
 
         let mut o = dbase;
+        let mut erased_sectors = 0u32;
         while o < dend {
             flash::erase_sector(o)?;
             o += SEC;
+            erased_sectors += 1;
+            if crate::scheduler::is_running() && (erased_sectors & 7) == 0 {
+                crate::scheduler::yield_now();
+            }
         }
 
         let plan = self.build_plan();
@@ -901,7 +906,33 @@ impl FsState {
         };
         let mut st = FsState::empty(geom, active, chosen.generation, slot);
         st.replay(active)?;
+        if st.has_dirty_tail(active)? {
+            crate::println!(
+                "[espfs] warning: torn or un-erased flash tail at offset 0x{:X} in half {}; compacting clean prefix",
+                st.cursor,
+                active
+            );
+            st.compact()?;
+        }
         Ok(Some(st))
+    }
+
+    /// Detects any non-`0xFF` byte at or beyond `self.cursor` in `half` (left by a power
+    /// cut mid-write or corrupted tail). Programming NOR flash over non-`0xFF` bytes
+    /// performs bitwise `AND` and would silently corrupt future appends unless compacted.
+    fn has_dirty_tail(&self, half: usize) -> KResult<bool> {
+        let mut off = self.cursor;
+        let end = self.half_end(half);
+        let mut buf = [0xFFu8; 256];
+        while off < end {
+            let take = core::cmp::min((end - off) as usize, buf.len());
+            flash::read(off, &mut buf[..take])?;
+            if buf[..take].iter().any(|&b| b != 0xFF) {
+                return Ok(true);
+            }
+            off += take as u32;
+        }
+        Ok(false)
     }
 
     fn format(geom: Geom) -> KResult<FsState> {
@@ -963,7 +994,7 @@ fn splice_extent(f: &mut FileData, off: u32, len: u32, flash_off: u32) {
 }
 
 struct EspFsInner {
-    state: Mutex<FsState>,
+    state: TaskMutex<FsState>,
 }
 
 impl EspFsInner {
@@ -1132,7 +1163,7 @@ impl EspFs {
         };
         Ok(Arc::new(EspFs {
             inner: Arc::new(EspFsInner {
-                state: Mutex::new(st),
+                state: TaskMutex::new(st),
             }),
         }))
     }
@@ -1142,7 +1173,7 @@ impl EspFs {
         let st = FsState::format(geom)?;
         Ok(Arc::new(EspFs {
             inner: Arc::new(EspFsInner {
-                state: Mutex::new(st),
+                state: TaskMutex::new(st),
             }),
         }))
     }

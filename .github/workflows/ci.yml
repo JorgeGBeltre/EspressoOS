@@ -95,6 +95,9 @@ jobs:
 
           cargo check --release --features "exec-pool-4mb"
           cargo check --release --features "smp pms exec-pool-4mb"
+          cargo check --release --features "board-es3c35p"
+          cargo check --release --features "board-es3c35p display-sim-fail"
+          cargo check --release --features "board-es3c35p smp"
 
           espflash save-image \
             --chip esp32s3 \

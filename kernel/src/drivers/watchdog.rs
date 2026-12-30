@@ -1,7 +1,10 @@
 #![allow(dead_code)]
 
+use crate::arch::xtensa::sync::Mutex;
 use crate::prelude::*;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use esp_hal::peripherals::TIMG1;
+use esp_hal::timer::timg::{MwdtStageAction, TimerGroup, Wdt};
 
 extern "C" {
     fn rtc_get_reset_reason(cpu_no: u32) -> u32;
@@ -47,13 +50,68 @@ impl ResetReason {
     }
 }
 
+/// `80 MHz / 40_000 = 2,000 Hz` (0.5 ms per tick), supporting timeouts up to >2,000,000 s
+/// without `u32` hold-register overflow.
+const MWDT1_PRESCALE: u16 = 40_000;
+const MWDT1_TICKS_PER_SEC: u32 = 2_000;
+const WDT_WKEY_UNLOCK: u32 = 0x50D8_3AA1;
+
+static HW_WDT: Mutex<Option<Wdt<TIMG1>>> = Mutex::new(None);
 static FEEDS_COUNT: AtomicU32 = AtomicU32::new(0);
 static WDT_ENABLED: AtomicBool = AtomicBool::new(true);
 static WDT_TIMEOUT_SECS: AtomicU32 = AtomicU32::new(10);
 
-pub fn init() {
+fn program_mwdt1_registers(enabled: bool, timeout_secs: u32) {
+    let reg = unsafe { &*TIMG1::PTR };
+    let hold_ticks = timeout_secs.clamp(1, 3600).saturating_mul(MWDT1_TICKS_PER_SEC);
+    unsafe {
+        reg.wdtwprotect().write(|w| w.wdt_wkey().bits(WDT_WKEY_UNLOCK));
+        if !enabled {
+            reg.wdtconfig0().write(|w| w.bits(0));
+        } else {
+            reg.wdtconfig1()
+                .write(|w| w.wdt_clk_prescale().bits(MWDT1_PRESCALE));
+            reg.wdtconfig2()
+                .write(|w| w.wdt_stg0_hold().bits(hold_ticks));
+            reg.wdtconfig0().write(|w| {
+                w.wdt_flashboot_mod_en()
+                    .bit(false)
+                    .wdt_en()
+                    .bit(true)
+                    .wdt_stg0()
+                    .bits(MwdtStageAction::ResetSystem as u8)
+                    .wdt_cpu_reset_length()
+                    .bits(7)
+                    .wdt_sys_reset_length()
+                    .bits(7)
+                    .wdt_stg1()
+                    .bits(MwdtStageAction::Off as u8)
+                    .wdt_stg2()
+                    .bits(MwdtStageAction::Off as u8)
+                    .wdt_stg3()
+                    .bits(MwdtStageAction::Off as u8)
+            });
+            reg.wdtfeed().write(|w| w.bits(1));
+        }
+        reg.wdtwprotect().write(|w| w.wdt_wkey().bits(0));
+    }
+}
+
+pub fn init(timg1: TIMG1) {
     let reason = get_reset_reason();
-    esp_println::println!("[watchdog] Initialized. Boot reset reason: {}", reason.as_str());
+    let tg1 = TimerGroup::new(timg1);
+    let secs = WDT_TIMEOUT_SECS.load(Ordering::Relaxed);
+    {
+        let mut guard = HW_WDT.lock();
+        *guard = Some(tg1.wdt);
+        program_mwdt1_registers(true, secs);
+    }
+    WDT_ENABLED.store(true, Ordering::Release);
+    esp_println::println!(
+        "[watchdog] Hardware MWDT1 (TIMG1, {}s) initialized. Boot reset reason: {}",
+        secs,
+        reason.as_str()
+    );
 }
 
 pub fn get_reset_reason() -> ResetReason {
@@ -63,6 +121,10 @@ pub fn get_reset_reason() -> ResetReason {
 
 pub fn feed() {
     if WDT_ENABLED.load(Ordering::Relaxed) {
+        let mut guard = HW_WDT.lock();
+        if let Some(wdt) = guard.as_mut() {
+            wdt.feed();
+        }
         FEEDS_COUNT.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -76,7 +138,11 @@ pub fn is_enabled() -> bool {
 }
 
 pub fn set_enabled(enabled: bool) {
-    WDT_ENABLED.store(enabled, Ordering::Relaxed);
+    WDT_ENABLED.store(enabled, Ordering::Release);
+    let guard = HW_WDT.lock();
+    if guard.is_some() {
+        program_mwdt1_registers(enabled, WDT_TIMEOUT_SECS.load(Ordering::Relaxed));
+    }
 }
 
 pub fn timeout_secs() -> u32 {
@@ -84,7 +150,12 @@ pub fn timeout_secs() -> u32 {
 }
 
 pub fn set_timeout(secs: u32) {
-    WDT_TIMEOUT_SECS.store(secs, Ordering::Relaxed);
+    let clamped = secs.clamp(1, 3600);
+    WDT_TIMEOUT_SECS.store(clamped, Ordering::Release);
+    let guard = HW_WDT.lock();
+    if guard.is_some() {
+        program_mwdt1_registers(WDT_ENABLED.load(Ordering::Relaxed), clamped);
+    }
 }
 
 // IOCTL command codes for /dev/watchdog

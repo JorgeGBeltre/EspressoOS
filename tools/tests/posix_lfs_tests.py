@@ -21,6 +21,7 @@ Ejecutar:  python tools/tests/posix_lfs_tests.py   (o via run_all.py)
 import gzip
 import hashlib
 import hmac
+import os
 import struct
 import unittest
 from typing import Dict, List, Optional, Tuple

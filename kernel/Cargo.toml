@@ -36,6 +36,13 @@ flash-8mb = []
 # 4 MB userland execution pool (32 slots of 64 KB per half, 4 MB PSRAM heap).
 # Default is the 2 MB standard profile (32 slots of 32 KB per half, 6 MB heap).
 exec-pool-4mb = []
+# Optional multimodal graphical display subsystem (default remains Serial-only).
+display = []
+# LCDwiki ES3C35P (ESP32-S3-N16R8, 3.5" 320x480 IPS RGB565, Sitronix ST77922 Quad-SPI).
+board-es3c35p = ["display"]
+display-es3c35p = ["board-es3c35p"]
+# Controlled fault-injection feature for testing non-blocking Serial fallback on display init failure.
+display-sim-fail = ["display"]
 
 # ============================================================================
 # Dependencias externas — CONSOLIDADAS por el agente de integración a partir de

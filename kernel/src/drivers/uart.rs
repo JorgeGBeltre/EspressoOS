@@ -153,20 +153,158 @@ static CONSOLE: Console = Console::new();
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(feature = "board-es3c35p")]
+static USB_JTAG_TIMED_OUT: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "board-es3c35p")]
+fn usb_jtag_wait_free() -> bool {
+    const TIMEOUT_SPINS: u32 = 16_000;
+    let mut spins = TIMEOUT_SPINS;
+    while (unsafe { reg_read(EP1_CONF_REG) } & CONF_IN_EP_DATA_FREE) == 0 {
+        if spins == 0 {
+            USB_JTAG_TIMED_OUT.store(true, Ordering::Relaxed);
+            return false;
+        }
+        spins -= 1;
+        core::hint::spin_loop();
+    }
+    true
+}
+
+/// Non-blocking native USB-Serial/JTAG TX mirror for boards whose USB-C port
+/// wires directly to ESP32-S3 `0x6003_8000` (`VID 0x303A / PID 0x1001`, e.g. LCDwiki ES3C35P).
+/// Latches `USB_JTAG_TIMED_OUT` if no CDC host drains EP1 so unplugged USB never stalls `UART0`.
+#[cfg(feature = "board-es3c35p")]
+fn usb_jtag_write(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let fifo_free = (unsafe { reg_read(EP1_CONF_REG) } & CONF_IN_EP_DATA_FREE) != 0;
+    if !fifo_free {
+        if USB_JTAG_TIMED_OUT.load(Ordering::Relaxed) {
+            return;
+        }
+        if !usb_jtag_wait_free() {
+            return;
+        }
+    } else {
+        USB_JTAG_TIMED_OUT.store(false, Ordering::Relaxed);
+    }
+
+    let mut wrote_any = false;
+    for &b in bytes {
+        if (unsafe { reg_read(EP1_CONF_REG) } & CONF_IN_EP_DATA_FREE) == 0 {
+            if wrote_any {
+                unsafe { reg_write(EP1_CONF_REG, CONF_WR_DONE) };
+            }
+            if !usb_jtag_wait_free() {
+                return;
+            }
+        }
+        unsafe { reg_write(EP1_REG, b as u32) };
+        wrote_any = true;
+    }
+    if wrote_any {
+        unsafe { reg_write(EP1_CONF_REG, CONF_WR_DONE) };
+    }
+}
+
+#[cfg(feature = "board-es3c35p")]
+#[inline]
+fn usb_jtag_read_byte() -> Option<u8> {
+    if (unsafe { reg_read(EP1_CONF_REG) } & CONF_OUT_EP_DATA_AVAIL) != 0 {
+        Some((unsafe { reg_read(EP1_REG) } & 0xFF) as u8)
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "board-es3c35p")]
+pub fn rearm_usb_jtag() {
+    USB_JTAG_TIMED_OUT.store(false, Ordering::Relaxed);
+}
+
+#[cfg(feature = "board-es3c35p")]
+#[inline]
+fn uart0_write_byte(b: u8) {
+    const UART0_FIFO: *mut u32 = 0x6000_0000 as *mut u32;
+    const UART0_STATUS: *const u32 = 0x6000_001C as *const u32;
+    unsafe {
+        let mut spins = 0u32;
+        while ((core::ptr::read_volatile(UART0_STATUS) >> 16) & 0x3FF) >= 126 && spins < 100_000 {
+            spins += 1;
+            core::hint::spin_loop();
+        }
+        core::ptr::write_volatile(UART0_FIFO, b as u32);
+    }
+}
+
+#[cfg(feature = "board-es3c35p")]
+fn uart0_write(bytes: &[u8]) {
+    for &b in bytes {
+        uart0_write_byte(b);
+    }
+}
+
+#[cfg(feature = "board-es3c35p")]
+struct DualSerialFmt;
+
+#[cfg(feature = "board-es3c35p")]
+impl core::fmt::Write for DualSerialFmt {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for chunk in s.as_bytes().split_inclusive(|&b| b == b'\n') {
+            if let Some(body) = chunk.strip_suffix(b"\n") {
+                let trimmed = body.strip_suffix(b"\r").unwrap_or(body);
+                if !trimmed.is_empty() {
+                    uart0_write(trimmed);
+                    usb_jtag_write(trimmed);
+                }
+                uart0_write(b"\r\n");
+                usb_jtag_write(b"\r\n");
+            } else if !chunk.is_empty() {
+                uart0_write(chunk);
+                usb_jtag_write(chunk);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Formats and emits a line once to hardware `UART0` (`0x6000_0000`) and once to native
+/// `USB_SERIAL_JTAG` (`0x6003_8000`, `COM10`), matching `rm64-esp32::ConsolaSerie` without
+/// duplicating `esp_println/auto` output on USB-C boards.
+#[cfg(feature = "board-es3c35p")]
+pub fn dual_println_fmt(args: core::fmt::Arguments<'_>) {
+    crate::arch::xtensa::interrupts::critical_section(|| {
+        use core::fmt::Write as _;
+        let _ = core::fmt::write(&mut DualSerialFmt, args);
+        uart0_write(b"\r\n");
+        usb_jtag_write(b"\r\n");
+    });
+}
+
 pub fn init() -> KResult<()> {
     INITIALIZED.store(true, Ordering::Release);
     Ok(())
 }
 
 pub fn write(buf: &[u8]) -> usize {
-    match core::str::from_utf8(buf) {
-        Ok(s) => esp_println::print!("{}", s),
-        Err(_) => {
-            for &b in buf {
-                esp_println::print!("{}", b as char);
+    #[cfg(not(feature = "board-es3c35p"))]
+    {
+        match core::str::from_utf8(buf) {
+            Ok(s) => esp_println::print!("{}", s),
+            Err(_) => {
+                for &b in buf {
+                    esp_println::print!("{}", b as char);
+                }
             }
         }
     }
+    #[cfg(feature = "board-es3c35p")]
+    crate::arch::xtensa::interrupts::critical_section(|| {
+        uart0_write(buf);
+        usb_jtag_write(buf);
+    });
     buf.len()
 }
 
@@ -196,10 +334,22 @@ fn uart0_read_byte() -> Option<u8> {
     None
 }
 
+#[inline]
+fn next_rx_byte() -> Option<u8> {
+    if let Some(b) = uart0_read_byte() {
+        return Some(b);
+    }
+    #[cfg(feature = "board-es3c35p")]
+    if let Some(b) = usb_jtag_read_byte() {
+        return Some(b);
+    }
+    None
+}
+
 pub fn read(buf: &mut [u8]) -> usize {
     let mut n = 0usize;
     while n < buf.len() {
-        match uart0_read_byte() {
+        match next_rx_byte() {
             Some(b) => {
                 if let Some(slot) = buf.get_mut(n) {
                     *slot = b;
@@ -213,5 +363,5 @@ pub fn read(buf: &mut [u8]) -> usize {
 }
 
 pub fn getc() -> Option<u8> {
-    uart0_read_byte()
+    next_rx_byte()
 }

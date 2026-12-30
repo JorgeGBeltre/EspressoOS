@@ -25,7 +25,12 @@ where
     SCL: Peripheral + 'static,
     SCL::P: PeripheralOutput,
 {
-    let i2c = I2c::new(i2c0, Config::default())
+    #[cfg(feature = "board-es3c35p")]
+    let cfg = Config::default().with_frequency(fugit::HertzU32::kHz(400));
+    #[cfg(not(feature = "board-es3c35p"))]
+    let cfg = Config::default();
+
+    let i2c = I2c::new(i2c0, cfg)
         .map_err(|_| KError::IoError)?
         .with_sda(sda)
         .with_scl(scl);

@@ -146,6 +146,7 @@ impl SessionChannel {
                         let _ = push(&self.to_session, &rx[..got2]);
                     }
                 }
+                crate::display::mirror_console_bytes(buf);
                 Ok(buf.len())
             }
             ChannelKind::Ssh { .. } => {

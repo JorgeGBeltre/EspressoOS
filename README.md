@@ -44,17 +44,37 @@ All runtime output and shells are in **English**, identifying the system as **Es
 
 ## 1. Hardware Target
 
-| Item | Value |
-| :--- | :--- |
-| Board | ESP32-S3-WROOM-1-N16R8 development board |
-| CPU | Xtensa LX7 dual-core (ProCpu + AppCpu), max frequency `CpuClock::max()` |
-| Flash | 16 MB external SPI NOR |
-| PSRAM | 8 MB Octal (`octal-psram`) — requires a release build (`--release`) |
-| Console | UART0 via on-board USB-to-UART bridge (CH343 chip, USB `1a86:55d3`) |
-| Radio | 2.4 GHz Wi-Fi (STA mode) + Bluetooth Low Energy (BLE) via `esp-wifi` |
-| Toolchain | Espressif `esp` Rust toolchain (`xtensa-esp32s3-none-elf`), `esp-hal 0.23.1`, `espflash 3.3.0` |
+EspressoOS supports **headless ESP32-S3 boards over Serial/UART** by default as well as **ESP32-S3 boards with an integrated Quad-SPI LCD panel** in combined multimodal (Display + Serial) mode:
 
-> Note on serial port: The console is configured on UART0 (`uart` feature in `esp-println`). If your board only exposes native USB-Serial-JTAG, switch the feature in `kernel/Cargo.toml` from `uart` to `jtag-serial`.
+| Item | Headless Reference (Default) | Display Target (`--features board-es3c35p`) |
+| :--- | :--- | :--- |
+| Board | ESP32-S3-WROOM-1-N16R8 (16 MB) / Seeed XIAO ESP32-S3 (`--features flash-8mb`, 8 MB) | **LCDwiki ES3C35P** / ES3C35P-NS (`ESP32-S3-N16R8`) |
+| CPU | Xtensa LX7 dual-core (ProCpu + AppCpu), `CpuClock::max()` (240 MHz) | Xtensa LX7 dual-core (ProCpu + AppCpu), `CpuClock::max()` (240 MHz) |
+| Flash | 16 MB external SPI NOR (8 MB with `flash-8mb`) | 16 MB external SPI NOR |
+| PSRAM | 8 MB Octal (`octal-psram`) — requires `--release` | 8 MB Octal (`octal-psram`) — requires `--release` (`300 KB` RGB565 FB) |
+| Display | None (`mode: serial-only`, 0 B FB allocated) | 3.5" IPS `320×480` RGB565, **Sitronix ST77922** over Quad-SPI (`SPI2` @ 40 MHz + GDMA) |
+| Console | UART0 (`GPIO43 TX / GPIO44 RX`, CH343 `1a86:55d3`) | Combined **Multimodal**: `UART0` Serial + live `50×14` graphical LCD terminal |
+| Radio | 2.4 GHz Wi-Fi (STA mode) + BLE via `esp-wifi` | 2.4 GHz Wi-Fi (STA mode) + BLE via `esp-wifi` |
+| Toolchain | Espressif `esp` Rust toolchain (`xtensa-esp32s3-none-elf`), `esp-hal 0.23.1`, `espflash 3.3.0` | Espressif `esp` Rust toolchain (`xtensa-esp32s3-none-elf`), `esp-hal 0.23.1`, `espflash 3.3.0` |
+
+### LCDwiki ES3C35P Quad-SPI GPIO Mapping (`--features board-es3c35p`)
+
+| Signal | GPIO | Direction / Bus | Notes |
+| :--- | :---: | :--- | :--- |
+| `QSPI_CS` | `GPIO10` | `SPI2` `FSPICS0` | Hardware chip select via `.with_cs(GPIO10)`. |
+| `QSPI_CLK` | `GPIO12` | `SPI2` `FSPICLK` | 40 MHz Quad-SPI clock (`SPI Mode 0`). |
+| `QSPI_D0` | `GPIO11` | `SPI2` `SIO0` | `0x02`/`0x32` opcode, 24-bit register address, and Quad data bit 0. |
+| `QSPI_D1` | `GPIO13` | `SPI2` `SIO1` | Quad-SPI data bit 1. |
+| `QSPI_D2` | `GPIO14` | `SPI2` `SIO2` | Quad-SPI data bit 2. |
+| `QSPI_D3` | `GPIO9` | `SPI2` `SIO3` | Quad-SPI data bit 3. |
+| `QSPI_BL` | `GPIO41` | Push-Pull Output | Backlight control, **active `HIGH`** (enabled after ping-pong GDMA black GRAM clear). |
+| `QSPI_TE` | `GPIO42` | Input (Pull-Down) | Tearing Effect signal with bounded (`<= 300 µs`) non-blocking sync. |
+| `TP_RST` | `GPIO48` | Push-Pull Output | Capacitive touch (`ST7123` @ `0x55`) reset pulsed `LOW` 10 ms -> `HIGH` before `I2C0` init so cold boot never clamps `SDA`. |
+| `PA_SHUTDOWN` | `GPIO1` | Push-Pull Output | `SC8002B` speaker amplifier shutdown (active `LOW`, held `HIGH` = muted at boot). |
+| `LCD_RST` | `EN / CHIP_PU` | Hardware Reset | Tied physically to `CHIP_PU` (no separate `RST` or `D/C` GPIO). |
+| `I2C0 SDA / SCL` | `GPIO38 / GPIO39` | Open-Drain (400 kHz) | Automatically routed on `board-es3c35p` (`ST7123` touch `0x55` probed & polled live; `ES8311` codec `0x18` probed). |
+
+> Note on serial port: Headless builds use `UART0` (`GPIO43 TX / GPIO44 RX`, `uart` feature in `esp-println`). When built with `--features board-es3c35p`, `drivers::uart` automatically multiplexes interactive Serial console I/O across **both** `UART0` (`GPIO43/44`) **and** the ES3C35P's native USB-C `USB-Serial/JTAG` port (`0x303A:0x1001`, non-blocking if unplugged) out of the box. For early `esp-println` boot lines over native USB-Serial/JTAG without `UART0`, you can also switch `"uart"` to `"jtag-serial"` in `kernel/Cargo.toml`.
 
 ---
 
@@ -99,6 +119,7 @@ EspressoOS boots and executes on physical ESP32-S3 hardware. The system acquires
 ### Partial or Feature-Gated Capabilities
 
 - **I2C (`/dev/i2c0`) & SPI (`/dev/spi0`)**: Master drivers and `ioctl` interface implemented and verified on open bus.
+- **Multimodal LCD Display (`--features board-es3c35p`)**: Optional graphical output subsystem (`kernel/src/display/`) driving the **LCDwiki ES3C35P** 3.5" `320×480` RGB565 IPS panel via the **Sitronix ST77922** Quad-SPI controller (`SPI2` @ 40 MHz with hardware `CS` on `GPIO10` + Ping-Pong `DMA_CH0`). Verified on physical **LCDwiki ES3C35P (`ESP32-S3-N16R8`)** hardware: renders live OS name/version, kernel uptime, CPU/SMP & PSRAM-Exec slots, SRAM+PSRAM usage bar, Wi-Fi state/SSID/IPv4, live `ST7123` (`0x55`) touch status/coordinates, recent `klog` events, and a `50×14` live console mirror at `5 Hz` while keeping `UART0` + `USB-Serial/JTAG` completely active. Any display initialization or DMA transfer failure automatically falls back to Serial-only operation (`mode: fallback-serial` in `/sys/display`) without blocking the kernel. Full userland touch gesture routing and `ES8311` (`0x18`) I2S audio playback remain pending future expansion.
 - **Light Sleep**: Removed (`power sleep` no longer exists). esp-hal's `rtc.sleep_light()` hangs the CPU on this hardware/HAL generation; `power deep-sleep` and `power reboot` cover the same use cases without that risk.
 - **Dual-Core Execution (SMP — `--features smp`)**: The physical ESP32-S3 SoC contains two Xtensa LX7 cores (ProCpu and AppCpu). By default, EspressoOS executes in uniprocessor mode on ProCpu to guarantee real-time Wi-Fi responsiveness and eliminate spinlock bus contention across shared peripherals. Dual-core execution is fully implemented and can be compiled in with `cargo run --release --features smp`.
 - **Hardware Memory Protection (PMS — `--features pms`)**: Baseline memory isolation (32-slot PSRAM-Exec execution pools, stack watermarking with canary bounds checking, and syscall argument validation) is active by default. The ESP32-S3 hardware Peripheral & Memory Protection Unit (PMS) is feature-gated to avoid cross-world permission traps during zero-copy DMA transfers; enabling `--features pms` activates DRAM0/IRAM0 violation monitors and enables `pms world1` W^X execution enforcement.
@@ -108,7 +129,7 @@ EspressoOS boots and executes on physical ESP32-S3 hardware. The system acquires
 
 ## 3. Architecture by Subsystem
 
-Module tree declared in `kernel/src/main.rs`: `arch`, `coredump`, `drivers`, `fs`, `klog`, `mm`, `ota`, `prelude`, `scheduler`, `session`, `shell`, `syscall`, `vfs`, `wifi_credentials`.
+Module tree declared in `kernel/src/main.rs`: `arch`, `coredump`, `display`, `drivers`, `fs`, `klog`, `mm`, `ota`, `prelude`, `scheduler`, `session`, `shell`, `syscall`, `vfs`, `wifi_credentials`.
 
 ### 3.1 Boot Sequence
 
@@ -274,6 +295,7 @@ The system call ABI spans 50 syscalls (`0..=49` in `kernel/src/syscall/table.rs`
   - `/sys/smp`: Multiprocessing status.
   - `/sys/pms`: Hardware memory protection status.
   - `/sys/power`: CPU, APB, and XTAL clock frequencies and supported sleep modes.
+  - `/sys/display`: Active output modality (`serial-only`, `multimodal (display + serial)`, or `fallback-serial`), panel controller, resolution, PSRAM framebuffer size, GPIO mapping, backlight state, and flushed frame counter.
 - **Pipes** (`kernel/src/vfs/pipe.rs`): In-memory IPC pipes supporting blocking reads/writes and task notification.
 - **Sockets** (`kernel/src/vfs/socket.rs`): Userland socket interface over `smoltcp` for TCP, UDP, and raw ICMP (`SO_RCVTIMEO`, `FIONBIO`, `IP_TTL`, `ICMP_BIND_UDP`, and `ICMP_GET_LAST_PEER` `ioctl`s).
 - **Flash & Memory Filesystems**:
@@ -300,7 +322,7 @@ Data-carrying drivers follow a unified architecture pattern: `open("/dev/<node>"
 | `watchdog` | RTC/Timer Watchdog | `WDT_IOC_FEED` (0x5701), `WDT_IOC_GET_STATUS` (0x5702), `WDT_IOC_SET_TIMEOUT` (0x5703), `WDT_IOC_ENABLE` (0x5704). Writing feeds watchdog. | Hardware-Verified |
 | `pwm0` | LEDC Peripheral (8 channels) | `PWM_IOC_CONFIG` (0x5001), `PWM_IOC_SET_DUTY` (0x5002), `PWM_IOC_ENABLE` (0x5003), `PWM_IOC_DISABLE` (0x5004), `PWM_IOC_GET_STATUS` (0x5005). | Hardware-Verified |
 | `adc0` | SAR ADC1 (GPIO 1..10) | `ADC_IOC_READ` (0x4101), `ADC_IOC_GET_MV` (0x4102), `ADC_IOC_SAMPLE_AVG` (0x4103). Emits channel voltages and gauges on read. | Hardware-Verified |
-| `fb0` | Monochrome Framebuffer (128x64) | `FBIO_GET_VSCREENINFO` (0x4600), `FBIO_CLEAR` (0x4601), `FBIO_FILL` (0x4602), `FBIO_INVERT` (0x4603). Direct byte read/write (1024 B). | Hardware-Verified |
+| `fb0` | Virtual Monochrome FB (128x64) + Display Info | `FBIO_GET_VSCREENINFO` (0x4600), `FBIO_CLEAR` (0x4601), `FBIO_FILL` (0x4602), `FBIO_INVERT` (0x4603), `FBIO_GET_DISPLAY_INFO` (0x4610), `FBIO_SET_BACKLIGHT` (0x4611, `uid == 0`). Direct byte read/write (1024 B). | Hardware-Verified |
 | `random` / `urandom` | Hardware TRNG | Read streams cryptographically secure entropy from on-chip TRNG. | Hardware-Verified |
 
 ---
@@ -430,6 +452,9 @@ The following feature flags are available in `kernel/Cargo.toml`:
 | `diag-32k-stack` | *Disabled* | Increases default task stack size to 32 KB for diagnostic testing. |
 | `flash-8mb` | *Disabled* | Selects the 8 MB flash layout (`partitions-8mb.csv`) instead of the default 16 MB one; see [8 MB boards](#8-mb-boards-xiao-esp32-s3). |
 | `exec-pool-4mb` | *Disabled* | Selects the 4 MB extended PSRAM execution pool (32 slots of 64 KB per half, 4 MB heap) instead of the default 2 MB standard profile (32 slots of 32 KB per half, 6 MB heap). |
+| `display` | *Disabled* | Enables the multimodal `Console` / `Display` abstraction layer, PSRAM RGB565 `320×480` framebuffer, incremental UI compositor, and non-blocking `50×14` LCD terminal mirror. |
+| `board-es3c35p` (`display-es3c35p`) | *Disabled* | Enables **LCDwiki ES3C35P** hardware support (Sitronix ST77922 3.5" `320×480` RGB565 over `SPI2` Quad-SPI @ 40 MHz + `DMA_CH0`, `GPIO41` active-HIGH backlight, `GPIO42` TE, and `I2C0` routed to `GPIO38/39`) while preserving full `UART0` Serial operation. |
+| `display-sim-fail` | *Disabled* | Diagnostic fault-injection flag simulating a controlled `DisplayError::SimulatedFault` during display initialization to verify non-blocking fallback to Serial-only mode. |
 
 #### Compiling with Custom Profiles:
 
@@ -448,7 +473,26 @@ cargo run --release --features "smp pms"
 
 # Extended 4 MB PSRAM-Exec pool (64 KB ITEXT/UDATA per slot, 4 MB heap):
 cargo run --release --features exec-pool-4mb
+
+# Headless ESP32-S3 without display (default Serial-only mode):
+cargo build --release
+
+# LCDwiki ES3C35P (ST77922 320x480 RGB565 Quad-SPI LCD + Serial multimodal console):
+cargo build --release --features board-es3c35p
+cargo run --release --features board-es3c35p
+
+# LCDwiki ES3C35P with Dual-Core SMP enabled:
+cargo run --release --features "board-es3c35p smp"
 ```
+
+#### LCDwiki ES3C35P Display Mode & Serial Fallback
+
+- **Headless Compatibility by Default**: Building without `--features board-es3c35p` compiles EspressoOS in `serial-only` mode: no display pins are driven, zero PSRAM bytes are reserved for the RGB565 framebuffer, and `I2C0`/`SPI2` keep their standard devkit pinout.
+- **Combined Multimodal Operation**: With `--features board-es3c35p`, EspressoOS initializes `UART0` first, configures `SPI2` in 40 MHz Quad-SPI mode with `DMA_CH0` (`1-1-1` `0x02` register commands and `1-1-4` `0x32` pixel bursts), runs the verified 56-command ES3C35P ST77922 initialization sequence, allocates the `307,200 B` RGB565 framebuffer in Octal PSRAM, lights `GPIO41` (`QSPI_BL`), and spawns the low-priority `display-ui` task (`5 Hz` dirty-band refresh). Kernel logs and `UART0` console traffic mirror onto the `50×14` LCD viewport in `O(N)` RAM without ever blocking Serial.
+- **Automatic Non-Blocking Fallback to Serial**: If display bus setup, panel initialization, PSRAM framebuffer allocation, or runtime DMA flushing fails (testable deterministically with `--features "board-es3c35p display-sim-fail"`), the driver holds `GPIO41` `LOW`, omits/frees the PSRAM framebuffer, records `mode: fallback-serial` in `/sys/display`, logs the diagnostic message on Serial, and continues booting and running all OS services over Serial.
+- **Known Hardware Notes (`ES3C35P`)**:
+  - `LCD_RST` is wired directly to `EN / CHIP_PU`: after flashing EspressoOS over USB onto a board previously running third-party firmware, unplug and replug the USB-C cable once so `CHIP_PU` performs a true hardware power-on reset of the ST77922 controller.
+  - On-board capacitive touch (`ST7123` @ `I2C 0x55`) and audio codec (`ES8311` @ `I2C 0x18`) share `I2C0` on `GPIO38/39` (automatically pulsed via `TP_RST = GPIO48`, probed at boot, and polled non-blockingly for live `(x, y)` touch telemetry under `board-es3c35p`), while userland input event nodes and `I2S` audio playback remain planned for a subsequent phase.
 
 #### 8 MB boards (XIAO ESP32-S3)
 
@@ -804,6 +848,7 @@ EspressoOS/
 │   ├── build.rs             # Build script: compiles & compacts 238 userland ELFs + ESPF fixup tables
 │   ├── src/
 │   │   ├── arch/xtensa/     # Context switch, ISR vectors, and SYSTIMER driver
+│   │   ├── display/         # Optional multimodal Console/Display traits, ST77922 QSPI+DMA, PSRAM RGB565 FB & UI
 │   │   ├── drivers/         # Drivers: gpio, uart, i2c, spi, crypto, flash, power, ble, wifi, ssh
 │   │   ├── fs/              # Filesystems: espfs, ramfs, procfs, sysfs, littlefs, elf.rs
 │   │   ├── mm/              # Memory management: heap, psram_exec (slots), mpu (pms)
@@ -1180,6 +1225,10 @@ Selected with `--features flash-8mb` (constants in `kernel/src/prelude.rs`, tabl
   - Added canonical `/dev/{fd,stdin,stdout,stderr}` symlinks and `/dev/pts` directory in `DevFs`, persistent TRNG-seeded `/etc/machine-id`, per-process POSIX supplementary groups (`groups[8]` resolved from `/etc/group` and enforced across VFS DAC checks), `/proc/sessions` messaging/termination control, live DHCP routes in `/proc/net/route`, UDP/ICMP multi-hop `traceroute` socket `ioctl`s (`IP_TTL`, `ICMP_BIND_UDP`, `ICMP_GET_LAST_PEER`), and CPU core affinity sub-ops (`Syscall::Priority` `op=2..3`).
   - Upgraded `ip` (`addr`/`link`/`route`/`neigh`), `ls` (`dir`/`vdir`), `hostname` (`dnsdomainname`, `-s/-d/-f/-i`), `init` & `systemctl` (`.service.d/*.conf` drop-ins and `mask`/`unmask`), `coredumpctl` (`clear`/`clean`), `id` (`-G`), and `groups`.
   - Expanded userland suite from 210 to **238 dynamic ELF binaries** (+ 14 `/bin` symlinks) with `scp`, `traceroute`, `systemd-machine-id-setup` (`systemd-id128`), `loginctl`, `networkctl`, `resolvectl`, `shutdown` (`halt`), `chsh`, `chfn`, `groupmod`, `gpasswd`, `pwck`, `grpck`, `faillog`, `wall`, `mesg`, `lz4` (`unlz4`, `lz4cat`), `zgrep`, `blkid`, `fsck`, `hwclock`, `sha1sum`, `numfmt`, `namei`, `whereis`, `more`, `tload`, and `taskset` — fitting cleanly within both 16 MB (`2,334,768 / 4,194,304 B`, `55.67%`) and 8 MB XIAO ESP32-S3 budgets (`2,334,784 / 2,621,440 B` `factory`, `286,656 B` headroom; `1,346,476 / 1,470,464 B` active `EspFs` half), validated across **324 automated tests passing with 100% success rate**.
+- **Phase 30–33 — Dual-Core SMP MSPI Isolation, WLAN/Loopback & Userland DNS Resolution, and Multimodal ST77922 Quad-SPI LCD Support**:
+  - Hardened dual-core SMP (`--features smp`) across raw MSPI NOR Flash/PSRAM XIP operations via Level-3 IRAM remote-core parking, Internal DRAM bounce/stack staging, and per-core context-switch stack handoff (`CORE_SWITCH_STACK`).
+  - Resolved WLAN/loopback socket lifecycle and blocking I/O semantics (`LoopbackWifiDevice`, local ICMP `EchoReply` synthesis, ephemeral UDP auto-bind, graceful deferred TCP close) and added centralized zero-`alloc` userland NSS/DNS IPv4 hostname resolution (`libc::resolve_ipv4`) across `ping`, `curl`, `tcping`, `nc`, `sntp`, and `nslookup`.
+  - Added optional multimodal graphical output subsystem (`kernel/src/display/`, `--features board-es3c35p` / `display-es3c35p`) supporting the **LCDwiki ES3C35P (`ESP32-S3-N16R8`)** 3.5" `320×480` RGB565 IPS panel driven by **Sitronix ST77922** over 40 MHz Quad-SPI (`SPI2` + `DMA_CH0`), PSRAM-backed RGB565 framebuffer with 16-row dirty-band DMA flushing, live system dashboard + `50×14` console mirror, `/sys/display` introspection, and non-blocking automatic fallback to Serial-only operation (`--features display-sim-fail`), while preserving 100% default Serial compatibility on headless ESP32-S3 boards.
 
 ### [0.1.0] - 2026-08-06
 

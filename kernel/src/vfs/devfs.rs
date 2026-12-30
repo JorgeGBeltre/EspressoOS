@@ -333,6 +333,8 @@ impl Device for ConsoleDevice {
         Ok(crate::drivers::uart::read(buf))
     }
     fn write(&self, _off: u64, buf: &[u8]) -> KResult<usize> {
-        Ok(crate::drivers::uart::write(buf))
+        let written = crate::drivers::uart::write(buf);
+        crate::display::mirror_console_bytes(buf);
+        Ok(written)
     }
 }

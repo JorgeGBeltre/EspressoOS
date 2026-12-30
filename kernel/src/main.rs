@@ -7,6 +7,7 @@ extern crate alloc;
 
 mod arch;
 mod coredump;
+mod display;
 mod drivers;
 mod fs;
 mod klog;
@@ -28,7 +29,20 @@ mod userland_bin {
 use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
 use esp_hal::main;
+#[cfg(not(feature = "board-es3c35p"))]
 use esp_println::println;
+
+#[cfg(feature = "board-es3c35p")]
+macro_rules! println {
+    () => {
+        $crate::drivers::uart::dual_println_fmt(core::format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        $crate::drivers::uart::dual_println_fmt(core::format_args!($($arg)*))
+    };
+}
+#[cfg(feature = "board-es3c35p")]
+pub(crate) use println;
 
 use crate::prelude::*;
 
@@ -146,6 +160,38 @@ fn main() -> ! {
         );
     }
 
+    #[cfg(feature = "board-es3c35p")]
+    {
+        // Following `rm64-esp32`: pulse `TP_RST` (`GPIO48`), mute `PA_SHUTDOWN` (`GPIO1`),
+        // and initialize the Sitronix ST77922 320x480 RGB565 panel over Quad-SPI (`SPI2` + `DMA_CH0`)
+        // BEFORE mounting flash filesystems so the LCD lights up immediately (< 0.5 s) even during
+        // first-boot `EspFs` formatting, and `ST7123` settles (>300 ms) before `I2C0` starts.
+        let _ = display::init_es3c35p(
+            peripherals.SPI2,
+            peripherals.DMA_CH0,
+            peripherals.GPIO10,
+            peripherals.GPIO12,
+            peripherals.GPIO11,
+            peripherals.GPIO13,
+            peripherals.GPIO14,
+            peripherals.GPIO9,
+            peripherals.GPIO41,
+            peripherals.GPIO42,
+            peripherals.GPIO48,
+            peripherals.GPIO1,
+        );
+        if let Err(e) =
+            drivers::i2c::init(peripherals.I2C0, peripherals.GPIO38, peripherals.GPIO39)
+        {
+            println!("[kernel] warning: i2c::init (ES3C35P GPIO38/39) failed: {:?}", e);
+        } else {
+            display::probe_es3c35p_i2c_peripherals();
+        }
+        klog::log_msg("Storage: mounting EspFs root partition...");
+        display::refresh_boot_frame();
+    }
+
+    println!("[kernel] mounting / (espfs)...");
     match fs::EspFs::mount() {
         Ok(espfs) => match vfs::mount("/", espfs) {
             Ok(()) => println!("[kernel] / mounted on flash (espfs)"),
@@ -257,6 +303,8 @@ fn main() -> ! {
         arch::xtensa::timer::uptime_ms() as u32,
         core::sync::atomic::Ordering::Relaxed,
     );
+    #[cfg(feature = "board-es3c35p")]
+    display::refresh_boot_frame();
 
     install_userland();
 
@@ -265,17 +313,22 @@ fn main() -> ! {
         arch::xtensa::timer::uptime_ms() as u32,
         core::sync::atomic::Ordering::Relaxed,
     );
+    #[cfg(feature = "board-es3c35p")]
+    display::refresh_boot_frame();
 
-    if let Err(e) = drivers::i2c::init(peripherals.I2C0, peripherals.GPIO8, peripherals.GPIO9) {
-        println!("[kernel] warning: i2c::init failed: {:?}", e);
-    }
-    if let Err(e) = drivers::spi::init(
-        peripherals.SPI2,
-        peripherals.GPIO12,
-        peripherals.GPIO11,
-        peripherals.GPIO13,
-    ) {
-        println!("[kernel] warning: spi::init failed: {:?}", e);
+    #[cfg(not(feature = "board-es3c35p"))]
+    {
+        if let Err(e) = drivers::i2c::init(peripherals.I2C0, peripherals.GPIO8, peripherals.GPIO9) {
+            println!("[kernel] warning: i2c::init failed: {:?}", e);
+        }
+        if let Err(e) = drivers::spi::init(
+            peripherals.SPI2,
+            peripherals.GPIO12,
+            peripherals.GPIO11,
+            peripherals.GPIO13,
+        ) {
+            println!("[kernel] warning: spi::init failed: {:?}", e);
+        }
     }
 
     scheduler::init();
@@ -289,6 +342,7 @@ fn main() -> ! {
     // children through clone_fd_table. The only difference left is which arm of
     // SessionChannel::write runs.
     let uart_chan = session::create(session::ChannelKind::Uart, None);
+    display::mark_console_session_live();
     match scheduler::spawn_blocked(
         "init-sup",
         init_supervisor_task,
@@ -322,6 +376,9 @@ fn main() -> ! {
         Ok(tid) => println!("[kernel] task 'heartbeat' created (tid={})", tid),
         Err(e) => println!("[kernel] warning: could not create heartbeat: {:?}", e),
     }
+
+    #[cfg(feature = "board-es3c35p")]
+    display::spawn_ui_task();
 
     drivers::wifi::provide_peripherals(
         peripherals.TIMG0,
@@ -358,6 +415,7 @@ fn main() -> ! {
     }
 
     println!("[kernel] starting the scheduler...");
+    klog::log_msg("System: Ready");
     BOOT_READY_MS.store(
         arch::xtensa::timer::uptime_ms() as u32,
         core::sync::atomic::Ordering::Relaxed,
@@ -394,12 +452,17 @@ fn init_supervisor_task(_arg: usize) {
 }
 
 fn heartbeat_task(_arg: usize) {
+    #[cfg(not(feature = "board-es3c35p"))]
     let _ = drivers::gpio::configure(LED_GPIO, drivers::gpio::PinMode::Output);
 
     let mut encendido = false;
     loop {
         encendido = !encendido;
+        #[cfg(not(feature = "board-es3c35p"))]
         let _ = drivers::gpio::write(LED_GPIO, encendido);
+        #[cfg(feature = "board-es3c35p")]
+        drivers::uart::rearm_usb_jtag();
+        let _ = encendido;
         drivers::watchdog::feed();
 
         sleep_ms(HEARTBEAT_MS);

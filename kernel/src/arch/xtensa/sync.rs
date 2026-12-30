@@ -188,10 +188,20 @@ impl<T: ?Sized> Drop for MutexGuard<'_, T> {
     }
 }
 
-/// Cooperative task-context mutex that serializes tasks WITHOUT masking CPU interrupts.
-/// Must never be acquired from an ISR; contended callers yield cooperatively to the scheduler.
+struct TaskMutexMeta {
+    locked: bool,
+    owner: Option<crate::scheduler::task::Tid>,
+    waiters: alloc::vec::Vec<crate::scheduler::task::Tid>,
+}
+
+/// Blocking task-context mutex with Priority Inheritance that serializes tasks WITHOUT
+/// masking CPU interrupts while the guard is held.
+///
+/// Must never be acquired from an ISR or while holding an interrupt-disabling `Mutex`.
+/// Contended callers park in `TaskState::Blocked` (zero busy-yield) and donate their
+/// priority (`pi_boost`) to the lock owner until `TaskMutexGuard` drops.
 pub struct TaskMutex<T: ?Sized> {
-    lock: SpinLock,
+    meta: Mutex<TaskMutexMeta>,
     data: UnsafeCell<T>,
 }
 
@@ -201,7 +211,11 @@ unsafe impl<T: ?Sized + Send> Sync for TaskMutex<T> {}
 impl<T> TaskMutex<T> {
     pub const fn new(value: T) -> Self {
         Self {
-            lock: SpinLock::new(),
+            meta: Mutex::new(TaskMutexMeta {
+                locked: false,
+                owner: None,
+                waiters: alloc::vec::Vec::new(),
+            }),
             data: UnsafeCell::new(value),
         }
     }
@@ -209,13 +223,54 @@ impl<T> TaskMutex<T> {
 
 impl<T: ?Sized> TaskMutex<T> {
     pub fn lock(&self) -> TaskMutexGuard<'_, T> {
-        while !self.lock.try_lock() {
-            if crate::scheduler::is_running() {
-                crate::scheduler::yield_now();
-            } else {
+        if !crate::scheduler::is_running() {
+            loop {
+                {
+                    let mut m = self.meta.lock();
+                    if !m.locked {
+                        m.locked = true;
+                        m.owner = None;
+                        break;
+                    }
+                }
                 crate::scheduler::core_sync::poll_park_request_iram();
                 core::hint::spin_loop();
             }
+            return TaskMutexGuard {
+                mutex: self,
+                _not_send: PhantomData,
+            };
+        }
+
+        let cur_tid = crate::scheduler::current();
+        loop {
+            {
+                let mut m = self.meta.lock();
+                if !m.locked {
+                    m.locked = true;
+                    m.owner = Some(cur_tid);
+                    m.waiters.retain(|&w| w != cur_tid);
+                    if !m.waiters.is_empty() {
+                        crate::scheduler::refresh_mutex_owner_boost(cur_tid, &m.waiters);
+                    }
+                    break;
+                }
+                if m.owner == Some(cur_tid) {
+                    panic!(
+                        "TaskMutex deadlock: task {} re-entered non-reentrant TaskMutex",
+                        cur_tid
+                    );
+                }
+                if !m.waiters.contains(&cur_tid) {
+                    m.waiters.push(cur_tid);
+                }
+                if let Some(owner_tid) = m.owner {
+                    crate::scheduler::park_task_on_mutex(cur_tid, owner_tid);
+                } else {
+                    crate::scheduler::block_current_noswitch();
+                }
+            }
+            crate::scheduler::yield_now();
         }
         TaskMutexGuard {
             mutex: self,
@@ -244,6 +299,19 @@ impl<T: ?Sized> DerefMut for TaskMutexGuard<'_, T> {
 
 impl<T: ?Sized> Drop for TaskMutexGuard<'_, T> {
     fn drop(&mut self) {
-        self.mutex.lock.unlock();
+        let should_preempt = {
+            let mut m = self.mutex.meta.lock();
+            m.locked = false;
+            let prev_owner = m.owner.take();
+            if crate::scheduler::is_running() && (prev_owner.is_some() || !m.waiters.is_empty()) {
+                crate::scheduler::unpark_mutex_waiters(prev_owner, &m.waiters)
+            } else {
+                false
+            }
+        };
+        if should_preempt && crate::scheduler::is_running() {
+            crate::scheduler::set_need_resched();
+            crate::scheduler::yield_now();
+        }
     }
 }

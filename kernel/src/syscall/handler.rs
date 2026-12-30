@@ -279,7 +279,7 @@ fn sys_exit(args: &[usize]) -> isize {
     let current_tid = crate::scheduler::current();
     crate::scheduler::mark_zombie(code);
 
-    let parent_to_wake = {
+    {
         let mut pt = crate::scheduler::process::PROCESS_TABLE.lock();
         let current_pid = pt.pid_of_tid(current_tid);
 
@@ -291,13 +291,12 @@ fn sys_exit(args: &[usize]) -> isize {
             }
             None => None,
         };
-        parent_pid
+        if let Some(parent_tid) = parent_pid
             .and_then(|p| pt.table.get(&p))
             .map(|p| p.main_task)
-    };
-
-    if let Some(parent_tid) = parent_to_wake {
-        crate::scheduler::unblock_task(parent_tid);
+        {
+            crate::scheduler::unblock_task(parent_tid);
+        }
     }
 
     crate::scheduler::set_need_resched();
@@ -457,38 +456,33 @@ fn sys_wait(args: &[usize]) -> isize {
 
     let target_pid = arg(args, 2) as u32;
     crate::session::poll_uart_signals();
+    let block_if_running = (options & 1) == 0;
 
-    if !crate::scheduler::process::has_matching_child(current_pid, target_pid) {
-        return KError::NotFound.as_errno();
-    }
-
-    let reaped =
-        crate::scheduler::process::take_zombie_child_matching(current_pid, target_pid);
-
-    if let Some((child_pid, code, slot)) = reaped {
-        if !status_ptr.is_null() {
-            unsafe {
-                *status_ptr = code;
+    match crate::scheduler::process::wait_or_block_matching(
+        current_pid,
+        target_pid,
+        block_if_running,
+    ) {
+        crate::scheduler::process::WaitOutcome::NoMatchingChildren => KError::NotFound.as_errno(),
+        crate::scheduler::process::WaitOutcome::Reaped(child_pid, code, slot) => {
+            if !status_ptr.is_null() {
+                unsafe {
+                    *status_ptr = code;
+                }
             }
+            if let Some(s) = slot {
+                crate::mm::psram_exec::slot_free(s);
+            }
+            crate::vfs::cleanup_process_fds(child_pid);
+            child_pid as isize
         }
-
-        // The image lived in a PSRAM slot, not on the heap: hand the slot back
-        // instead of the dealloc this used to do.
-        if let Some(s) = slot {
-            crate::mm::psram_exec::slot_free(s);
+        crate::scheduler::process::WaitOutcome::StillRunning => 0,
+        crate::scheduler::process::WaitOutcome::BlockedAndRestart => 0,
+        crate::scheduler::process::WaitOutcome::Interrupted => {
+            crate::scheduler::set_need_resched();
+            KError::Interrupted.as_errno()
         }
-        crate::vfs::cleanup_process_fds(child_pid);
-        return child_pid as isize;
     }
-
-    // WNOHANG (flag 1): si hay hijos vivos pero ninguno ha salido, retorna 0 de inmediato.
-    if options & 1 != 0 {
-        return 0;
-    }
-
-    crate::scheduler::block_current_noswitch();
-    crate::scheduler::set_restart_syscall();
-    0
 }
 
 fn sys_seek(args: &[usize]) -> isize {
@@ -634,7 +628,9 @@ fn sys_sbrk(_args: &[usize]) -> isize {
 fn sys_yield(args: &[usize]) -> isize {
     let sleep_ms = arg(args, 0);
     if sleep_ms > 0 {
-        crate::scheduler::sleep_ms((sleep_ms as u64).min(3_600_000));
+        if crate::scheduler::sleep_ms((sleep_ms as u64).min(3_600_000)) {
+            return KError::Interrupted.as_errno();
+        }
     } else {
         crate::scheduler::set_need_resched();
     }

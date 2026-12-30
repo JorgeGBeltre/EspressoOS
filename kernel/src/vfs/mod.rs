@@ -139,21 +139,24 @@ pub fn init() -> KResult<()> {
 }
 
 pub fn cleanup_process_fds(pid: Pid) {
-    let orphan_owners: Vec<u32> = {
+    let (closed_files, orphan_owners): (Vec<OpenFile>, Vec<u32>) = {
         let mut tables = PROCESS_FD_TABLES.lock();
         let removed = match tables.remove(&pid) {
             Some(t) => t,
             None => return,
         };
+        let mut files = Vec::new();
         let mut out = Vec::new();
         for slot in removed.entries.into_iter().flatten() {
             let owner = slot.lock_owner;
             if !out.contains(&owner) && !owner_still_open(&tables, owner) {
                 out.push(owner);
             }
+            files.push(slot);
         }
-        out
+        (files, out)
     };
+    drop(closed_files);
     for owner in orphan_owners {
         release_flock_owner(owner);
     }
@@ -320,16 +323,18 @@ pub fn open(path: &str, flags: OpenFlags) -> KResult<Fd> {
 
 pub fn close(fd: Fd) -> KResult<()> {
     let pid = crate::scheduler::process::get_current_pid().unwrap_or(0);
-    let release_owner = {
+    let (closed, release_owner) = {
         let mut tables = PROCESS_FD_TABLES.lock();
         let table = table_of(&mut tables, pid)?;
         let closed = table.remove(fd)?;
-        if !owner_still_open(&tables, closed.lock_owner) {
+        let rel = if !owner_still_open(&tables, closed.lock_owner) {
             Some(closed.lock_owner)
         } else {
             None
-        }
+        };
+        (closed, rel)
     };
+    drop(closed);
     if let Some(owner) = release_owner {
         release_flock_owner(owner);
     }
@@ -435,10 +440,34 @@ pub fn write(fd: Fd, buf: &[u8]) -> KResult<usize> {
 
 pub fn seek(fd: Fd, pos: SeekFrom) -> KResult<u64> {
     let pid = crate::scheduler::process::get_current_pid().unwrap_or(0);
-    let mut tables = PROCESS_FD_TABLES.lock();
-    let table = table_of(&mut tables, pid)?;
-    let file = table.get_mut(fd)?;
-    file.seek(pos)
+    match pos {
+        SeekFrom::Start(n) => {
+            let mut tables = PROCESS_FD_TABLES.lock();
+            let table = table_of(&mut tables, pid)?;
+            let file = table.get_mut(fd)?;
+            file.offset = n;
+            Ok(n)
+        }
+        SeekFrom::Current(d) => {
+            let mut tables = PROCESS_FD_TABLES.lock();
+            let table = table_of(&mut tables, pid)?;
+            let file = table.get_mut(fd)?;
+            let new = file::offset_add(file.offset, d)?;
+            file.offset = new;
+            Ok(new)
+        }
+        SeekFrom::End(d) => {
+            let inode = {
+                let mut tables = PROCESS_FD_TABLES.lock();
+                let table = table_of(&mut tables, pid)?;
+                let file = table.get_mut(fd)?;
+                file.inode.clone()
+            };
+            let new = file::offset_add(inode.size(), d)?;
+            commit_offset(pid, fd, &inode, new);
+            Ok(new)
+        }
+    }
 }
 
 pub fn mkdir(path: &str) -> KResult<()> {
@@ -600,7 +629,7 @@ pub fn dup2(oldfd: Fd, newfd: Fd) -> KResult<Fd> {
         return Err(KError::BadFd);
     }
     let pid = crate::scheduler::process::get_current_pid().unwrap_or(0);
-    let replaced_owner = {
+    let (prev, replaced_owner) = {
         let mut tables = PROCESS_FD_TABLES.lock();
         let table = table_of(&mut tables, pid)?;
 
@@ -618,13 +647,15 @@ pub fn dup2(oldfd: Fd, newfd: Fd) -> KResult<Fd> {
         }
 
         let prev = table.entries[newfd as usize].replace(open_file);
-        match prev {
+        let rel = match &prev {
             Some(old_open) if !owner_still_open(&tables, old_open.lock_owner) => {
                 Some(old_open.lock_owner)
             }
             _ => None,
-        }
+        };
+        (prev, rel)
     };
+    drop(prev);
     if let Some(owner) = replaced_owner {
         release_flock_owner(owner);
     }
@@ -681,16 +712,18 @@ pub fn close_in(pid: Pid, fd: Fd) {
     if fd < 0 {
         return;
     }
-    let release_owner = {
+    let (closed, release_owner) = {
         let mut tables = PROCESS_FD_TABLES.lock();
         let closed = tables
             .get_mut(&pid)
             .and_then(|table| table.remove(fd).ok());
-        match closed {
+        let rel = match &closed {
             Some(c) if !owner_still_open(&tables, c.lock_owner) => Some(c.lock_owner),
             _ => None,
-        }
+        };
+        (closed, rel)
     };
+    drop(closed);
     if let Some(owner) = release_owner {
         release_flock_owner(owner);
     }
@@ -815,12 +848,13 @@ pub fn flock(fd: Fd, operation: u32) -> KResult<()> {
     }
 
     let pid = crate::scheduler::process::get_current_pid().unwrap_or(0);
-    let (key, owner) = {
+    let (inode, owner) = {
         let mut tables = PROCESS_FD_TABLES.lock();
         let table = table_of(&mut tables, pid)?;
         let file = table.get_mut(fd)?;
-        (file.inode.inode_key(), file.lock_owner)
+        (file.inode.clone(), file.lock_owner)
     };
+    let key = inode.inode_key();
     if key.1 == 0 && key.0 == 0 {
         return Err(KError::InvalidArgument);
     }
@@ -920,7 +954,7 @@ pub fn umount_user(target: &str) -> KResult<()> {
 
 /// Snapshot of `(fd, target_description)` for `/proc/<pid>/fd`.
 pub fn list_process_fds(pid: Pid) -> Vec<(Fd, String)> {
-    let entries: Vec<(Fd, InodeKind, u64, bool, Option<String>)> = {
+    let raw_inodes: Vec<(Fd, Arc<dyn Inode>)> = {
         let tables = PROCESS_FD_TABLES.lock();
         let table = match tables.get(&pid) {
             Some(t) => t,
@@ -929,18 +963,18 @@ pub fn list_process_fds(pid: Pid) -> Vec<(Fd, String)> {
         let mut raw = Vec::new();
         for (idx, slot) in table.entries.iter().enumerate() {
             if let Some(open) = slot {
-                let k = open.inode.kind();
-                let ino = open.inode.meta().ino;
-                let is_sock = open.inode.as_socket().is_some();
-                let target = open.inode.fd_target();
-                raw.push((idx as Fd, k, ino, is_sock, target));
+                raw.push((idx as Fd, open.inode.clone()));
             }
         }
         raw
     };
 
-    let mut out = Vec::with_capacity(entries.len());
-    for (fd, kind, ino, is_sock, custom_target) in entries {
+    let mut out = Vec::with_capacity(raw_inodes.len());
+    for (fd, inode) in raw_inodes {
+        let kind = inode.kind();
+        let ino = inode.meta().ino;
+        let is_sock = inode.as_socket().is_some();
+        let custom_target = inode.fd_target();
         let desc = if let Some(t) = custom_target {
             t
         } else if is_sock {

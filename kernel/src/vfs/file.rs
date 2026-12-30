@@ -54,7 +54,7 @@ pub struct OpenFile {
     pub lock_owner: u32,
 }
 
-fn offset_add(base: u64, delta: i64) -> KResult<u64> {
+pub(super) fn offset_add(base: u64, delta: i64) -> KResult<u64> {
     if delta >= 0 {
         base.checked_add(delta as u64)
             .ok_or(KError::InvalidArgument)
@@ -87,19 +87,11 @@ impl OpenFile {
         })
     }
 
-    // No read/write here on purpose. Both would need a `&mut OpenFile`, which can
-    // only be obtained from the fd table while its guard is held, and that guard
-    // disables interrupts -- doing inode I/O under it wedges the kernel. The I/O
-    // paths live in vfs::read / vfs::write, which snapshot the fd and unlock
-    // first.
-
-    pub fn seek(&mut self, pos: SeekFrom) -> KResult<u64> {
-        let new = match pos {
-            SeekFrom::Start(n) => n,
-            SeekFrom::Current(d) => offset_add(self.offset, d)?,
-            SeekFrom::End(d) => offset_add(self.inode.size(), d)?,
-        };
-        self.offset = new;
-        Ok(new)
-    }
+    // No read, write, or seek here on purpose. Any method on `&mut OpenFile` can
+    // only be called while holding `PROCESS_FD_TABLES` (an interrupt-disabling
+    // `Mutex`), and calling `Inode` methods (`read_at`, `write_at`, or `size()` on
+    // `SeekFrom::End`) underneath it would enter blocking filesystems (`EspFs`'s
+    // `TaskMutex`, pipes, sockets) with `PROCESS_FD_TABLES` held. All three paths
+    // live in `vfs::{read, write, seek}`, which snapshot the `Arc<dyn Inode>` and
+    // unlock `PROCESS_FD_TABLES` before touching the inode.
 }

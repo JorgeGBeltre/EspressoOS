@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use libc::{println, sleep_ms, uptime_ms};
+use libc::{println, sleep_ms_interruptible, uptime_ms};
 
 /// Holds its slot long enough for a second instance to overlap it.
 ///
@@ -23,13 +23,13 @@ use libc::{println, sleep_ms, uptime_ms};
 /// Seconds to sleep when given no argument. Three, because that is what the
 /// concurrency test above is calibrated to -- two sessions have to overlap long
 /// enough for the overlap to be unambiguous in the output.
-const DEFAULT_SECS: usize = 3;
+const DEFAULT_SECS: u64 = 3;
 
 #[no_mangle]
 pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     let secs = if argc > 1 {
         let a = unsafe { libc::arg(argv, 1) };
-        match a.parse::<usize>() {
+        match a.parse::<u64>() {
             Ok(n) => n,
             Err(_) => {
                 println!("sleep: invalid time interval: {}", a);
@@ -44,10 +44,16 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     // "run it on one session while the other one sleeps" is not a test if the
     // output looks identical either way -- it just moves the claim onto whoever
     // was watching the clock.
-    let ms = secs.saturating_mul(1000);
+    let mut rem_ms = secs.saturating_mul(1000);
     let start = uptime_ms();
     println!("sleep: start t={}", start);
-    sleep_ms(ms);
+    while rem_ms > 0 {
+        let step = rem_ms.min(1_800_000) as usize;
+        if sleep_ms_interruptible(step) < 0 {
+            break;
+        }
+        rem_ms -= step as u64;
+    }
     println!("sleep: end   t={}", uptime_ms());
     0
 }

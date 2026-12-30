@@ -478,7 +478,7 @@ fn sleep_ms(ms: u64) {
         if rem == 0 {
             break;
         }
-        scheduler::sleep_ms(rem.min(50));
+        let _ = scheduler::sleep_ms(rem.min(50));
     }
     session::poll_uart_signals();
 }
@@ -491,7 +491,7 @@ fn sleep_ms(ms: u64) {
 /// size of the biggest binary -- would be 16 KB of it.
 fn content_matches(fd: vfs::Fd, want: &[u8]) -> bool {
     let mut off = 0usize;
-    let mut buf = [0u8; 512];
+    let mut buf = [0u8; 1024];
     while off < want.len() {
         let n = match vfs::read(fd, &mut buf) {
             // Short of `want` and out of file: a mismatch, not a match by exhaustion.
@@ -518,6 +518,7 @@ fn install_userland() {
 
     let mut n = 0u32;
     for (name, bytes) in userland_bin::USERLAND_BINARIES {
+        drivers::watchdog::feed();
         let path = alloc::format!("/bin/{}", name);
 
         let mut match_exists = false;
@@ -563,6 +564,7 @@ fn install_userland() {
                 // an instruction that neither faults nor returns.
                 let wrote = vfs::write(fd, bytes);
                 let _ = vfs::close(fd);
+                drivers::watchdog::feed();
                 match wrote {
                     Ok(w) if w == bytes.len() => {}
                     Ok(w) => {
@@ -1000,6 +1002,7 @@ fn init_etc_files() {
     }
 
     let slot = crate::ota::active_slot();
+    drivers::watchdog::feed();
     let state = crate::ota::get_state().unwrap_or(crate::ota::OtaImgState::Undefined);
     println!("[kernel] OTA boot slot: {:?}, state: {:?}", slot, state);
     if state == crate::ota::OtaImgState::PendingVerify {

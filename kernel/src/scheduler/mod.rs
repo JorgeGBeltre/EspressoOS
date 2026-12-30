@@ -24,7 +24,8 @@ pub fn set_task_priority(tid: Tid, prio: u8) {
     let clamped = prio.clamp(1, 40);
     let _ = with_sched(|s| {
         if let Some(t) = s.tasks.get_mut(&tid) {
-            t.priority = clamped;
+            t.base_priority = clamped;
+            t.priority = clamped.max(t.pi_boost);
         }
     });
 }
@@ -420,25 +421,8 @@ pub fn yield_now() {
     );
 }
 
-/// Puts the current task into `TaskState::Blocked` until `uptime_ms() >= now + ms`
-/// (woken by the `100 Hz` `SYSTIMER` tick ISR or early `unblock_task` on signals),
-/// allowing the `idle` task (`waiti 0`) and lower-priority (`nice > 0`) tasks to run.
-pub fn sleep_ms(ms: u64) {
-    if ms == 0 {
-        if is_running() {
-            yield_now();
-        }
-        return;
-    }
-    if !is_running() {
-        let start = crate::arch::xtensa::timer::uptime_ms();
-        while crate::arch::xtensa::timer::uptime_ms().saturating_sub(start) < ms {
-            core::hint::spin_loop();
-        }
-        return;
-    }
-    let deadline = crate::arch::xtensa::timer::uptime_ms().saturating_add(ms);
-    let blocked = with_sched(|s| {
+fn park_until_deadline(deadline: u64) -> bool {
+    with_sched(|s| {
         #[cfg(feature = "smp")]
         let cur = if core_id() == 1 {
             s.current1
@@ -463,9 +447,66 @@ pub fn sleep_ms(ms: u64) {
         s.ready.retain(|x| *x != cur);
         true
     })
-    .unwrap_or(false);
+    .unwrap_or(false)
+}
 
-    if blocked {
+/// Puts the current task into `TaskState::Blocked` until `uptime_ms() >= now + ms`
+/// (woken by the `100 Hz` `SYSTIMER` tick ISR or early `unblock_task` on signals),
+/// allowing the `idle` task (`waiti 0`) and lower-priority (`nice > 0`) tasks to run.
+///
+/// Re-sleeps across spurious `unblock_task` wakeups (such as an exiting child waking its
+/// parent), returning `true` early only when a user task has `pending_signals != 0`.
+pub fn sleep_ms(ms: u64) -> bool {
+    if ms == 0 {
+        if is_running() {
+            yield_now();
+        }
+        return false;
+    }
+    if !is_running() {
+        let start = crate::arch::xtensa::timer::uptime_ms();
+        while crate::arch::xtensa::timer::uptime_ms().saturating_sub(start) < ms {
+            core::hint::spin_loop();
+        }
+        return false;
+    }
+    let deadline = crate::arch::xtensa::timer::uptime_ms().saturating_add(ms);
+    let is_user = current_task_is_user();
+
+    loop {
+        if crate::arch::xtensa::timer::uptime_ms() >= deadline {
+            return false;
+        }
+
+        let (interrupted, blocked) = if is_user {
+            let cur_tid = current();
+            let pt = process::PROCESS_TABLE.lock();
+            let sig_pending = pt
+                .pid_of_tid(cur_tid)
+                .and_then(|pid| pt.table.get(&pid))
+                .map(|p| p.pending_signals != 0)
+                .unwrap_or(false);
+            if sig_pending {
+                with_sched(|s| {
+                    if let Some(t) = s.tasks.get_mut(&cur_tid) {
+                        t.wake_deadline_ms = None;
+                    }
+                });
+                (true, false)
+            } else {
+                (false, park_until_deadline(deadline))
+            }
+        } else {
+            (false, park_until_deadline(deadline))
+        };
+
+        if interrupted {
+            set_need_resched();
+            return true;
+        }
+        if !blocked {
+            return false;
+        }
         set_need_resched();
         yield_now();
     }
@@ -718,6 +759,14 @@ unsafe extern "C" fn complete_switch_on_core_stack(
     core: usize,
 ) -> *const esp_hal::xtensa_lx_rt::exception::Context {
     SCHED.force_unlock();
+    #[cfg(feature = "smp")]
+    if core == 0 {
+        let kick_c1 = with_sched(|s| !s.ready.is_empty() && s.current1 == s.idle1).unwrap_or(false);
+        if kick_c1 {
+            NEED_RESCHED[1].store(true, Ordering::Relaxed);
+            core_sync::notify_core1_resched();
+        }
+    }
 
     loop {
         let frame_ref = exit_frame_mut(core);
@@ -1084,4 +1133,134 @@ pub fn unblock_task(tid: Tid) {
     if wake_core1 {
         core_sync::notify_core1_resched();
     }
+}
+
+/// Atomically blocks `waiter_tid` on a contended `TaskMutex` and donates its priority
+/// (`pi_boost`) to `owner_tid` so a lower-priority (`nice > 0`) lock owner can never
+/// be starved by higher-priority waiters or peers.
+pub fn park_task_on_mutex(waiter_tid: Tid, owner_tid: Tid) {
+    #[allow(unused_mut)]
+    let mut wake_core1 = false;
+    with_sched(|s| {
+        let waiter_prio = s
+            .tasks
+            .get(&waiter_tid)
+            .map(|t| t.priority)
+            .unwrap_or(PRIO_DEFAULT);
+        if let Some(w) = s.tasks.get_mut(&waiter_tid) {
+            w.wake_deadline_ms = None;
+            w.state = TaskState::Blocked;
+        }
+        s.ready.retain(|x| *x != waiter_tid);
+
+        if let Some(owner) = s.tasks.get_mut(&owner_tid) {
+            if waiter_prio > owner.pi_boost {
+                owner.pi_boost = waiter_prio;
+            }
+            let boosted = owner.base_priority.max(owner.pi_boost);
+            if boosted > owner.priority {
+                owner.priority = boosted;
+                #[cfg(feature = "smp")]
+                if owner.state == TaskState::Ready
+                    && (owner.affinity.is_none() || owner.affinity == Some(1))
+                {
+                    let c1_prio = s.tasks.get(&s.current1).map(|t| t.priority).unwrap_or(0);
+                    if s.current1 == s.idle1 || boosted > c1_prio {
+                        NEED_RESCHED[1].store(true, Ordering::Relaxed);
+                        wake_core1 = true;
+                    }
+                }
+            }
+        }
+    });
+    set_need_resched();
+    #[cfg(feature = "smp")]
+    if wake_core1 {
+        core_sync::notify_core1_resched();
+    }
+}
+
+/// Recomputes `owner_tid`'s inherited priority from any remaining queued `TaskMutex` waiters.
+pub fn refresh_mutex_owner_boost(owner_tid: Tid, waiters: &[Tid]) {
+    with_sched(|s| {
+        let mut max_waiter: u8 = 0;
+        for &wtid in waiters {
+            if let Some(wt) = s.tasks.get(&wtid) {
+                if wt.state != TaskState::Zombie && wt.priority > max_waiter {
+                    max_waiter = wt.priority;
+                }
+            }
+        }
+        if let Some(owner) = s.tasks.get_mut(&owner_tid) {
+            owner.pi_boost = max_waiter;
+            owner.priority = owner.base_priority.max(owner.pi_boost);
+        }
+    });
+}
+
+/// Restores `prev_owner`'s `base_priority` upon `TaskMutex` release, wakes all blocked
+/// `waiters`, and returns `true` when a higher-priority task is now ready to preempt.
+pub fn unpark_mutex_waiters(prev_owner: Option<Tid>, waiters: &[Tid]) -> bool {
+    #[allow(unused_mut)]
+    let mut wake_core1 = false;
+    let should_preempt = with_sched(|s| {
+        if let Some(owner_tid) = prev_owner {
+            if let Some(owner) = s.tasks.get_mut(&owner_tid) {
+                owner.pi_boost = 0;
+                owner.priority = owner.base_priority;
+            }
+        }
+
+        let mut max_woke_core1: u8 = 0;
+        for &wtid in waiters {
+            if let Some(wt) = s.tasks.get_mut(&wtid) {
+                if wt.state == TaskState::Blocked {
+                    wt.wake_deadline_ms = None;
+                    wt.state = TaskState::Ready;
+                    if !s.ready.contains(&wtid) {
+                        s.ready.push(wtid);
+                    }
+                }
+                if wt.state == TaskState::Ready
+                    && (wt.affinity.is_none() || wt.affinity == Some(1))
+                    && wt.priority > max_woke_core1
+                {
+                    max_woke_core1 = wt.priority;
+                }
+            }
+        }
+
+        #[cfg(feature = "smp")]
+        if max_woke_core1 > 0 {
+            let c1_prio = s.tasks.get(&s.current1).map(|t| t.priority).unwrap_or(0);
+            if s.current1 == s.idle1 || max_woke_core1 > c1_prio {
+                NEED_RESCHED[1].store(true, Ordering::Relaxed);
+                wake_core1 = true;
+            }
+        }
+        let _ = max_woke_core1;
+
+        let core = core_id();
+        #[cfg(feature = "smp")]
+        let cur = if core == 1 { s.current1 } else { s.current };
+        #[cfg(not(feature = "smp"))]
+        let cur = s.current;
+
+        let cur_prio = s.tasks.get(&cur).map(|t| t.priority).unwrap_or(0);
+        s.ready.iter().any(|&rtid| {
+            s.tasks
+                .get(&rtid)
+                .map(|rt| {
+                    (rt.affinity.is_none() || rt.affinity == Some(core)) && rt.priority > cur_prio
+                })
+                .unwrap_or(false)
+        })
+    })
+    .unwrap_or(false);
+
+    #[cfg(feature = "smp")]
+    if wake_core1 {
+        core_sync::notify_core1_resched();
+    }
+    should_preempt
 }

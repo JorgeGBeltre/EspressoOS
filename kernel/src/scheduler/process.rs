@@ -166,6 +166,69 @@ pub fn take_zombie_child_matching(
     Some((proc.pid, proc.exit_code, proc.slot))
 }
 
+pub enum WaitOutcome {
+    Reaped(Pid, i32, Option<crate::mm::psram_exec::SlotIndex>),
+    NoMatchingChildren,
+    StillRunning,
+    BlockedAndRestart,
+    Interrupted,
+}
+
+/// Atomically inspects matching children under `PROCESS_TABLE.lock()` and, when
+/// `block_if_running` is true and no matching child has exited yet, parks the calling
+/// parent task (`block_current_noswitch` + `set_restart_syscall`) before releasing
+/// `PROCESS_TABLE`. Paired with `unblock_task(parent_tid)` inside `PROCESS_TABLE.lock()`
+/// on child exit, this eliminates any SMP lost-wakeup window in `sys_wait`.
+pub fn wait_or_block_matching(
+    parent: Pid,
+    target_pid: Pid,
+    block_if_running: bool,
+) -> WaitOutcome {
+    let mut pt = PROCESS_TABLE.lock();
+    let (has_match, sig_pending) = match pt.table.get(&parent) {
+        Some(p) => {
+            let m = if target_pid == 0 {
+                !p.children.is_empty()
+            } else {
+                p.children.contains(&target_pid)
+            };
+            (m, p.pending_signals != 0)
+        }
+        None => return WaitOutcome::NoMatchingChildren,
+    };
+    if !has_match {
+        return WaitOutcome::NoMatchingChildren;
+    }
+
+    let zombie_child = pt.table.get(&parent).and_then(|p| {
+        p.children.iter().copied().find(|&c| {
+            (target_pid == 0 || c == target_pid)
+                && pt
+                    .table
+                    .get(&c)
+                    .map(|cp| cp.state == ProcessState::Zombie)
+                    .unwrap_or(false)
+        })
+    });
+
+    if let Some(child) = zombie_child {
+        if let Some(proc) = pt.remove_process(child) {
+            return WaitOutcome::Reaped(proc.pid, proc.exit_code, proc.slot);
+        }
+    }
+
+    if !block_if_running {
+        return WaitOutcome::StillRunning;
+    }
+    if sig_pending {
+        return WaitOutcome::Interrupted;
+    }
+
+    super::block_current_noswitch();
+    super::set_restart_syscall();
+    WaitOutcome::BlockedAndRestart
+}
+
 /// Whether `parent` has any children (or `target_pid` specifically when non-zero) left to wait for.
 pub fn has_matching_child(parent: Pid, target_pid: Pid) -> bool {
     PROCESS_TABLE
@@ -568,7 +631,7 @@ pub fn fault_caller_info() -> (Pid, u16, String) {
 pub fn terminate_current_on_fault(code: i32) {
     let current_tid = super::current();
     super::mark_zombie(code);
-    let parent_to_wake = {
+    {
         let mut pt = PROCESS_TABLE.lock();
         let current_pid = pt.pid_of_tid(current_tid);
         let parent_pid = match current_pid.and_then(|pid| pt.table.get_mut(&pid)) {
@@ -579,12 +642,12 @@ pub fn terminate_current_on_fault(code: i32) {
             }
             None => None,
         };
-        parent_pid
+        if let Some(parent_tid) = parent_pid
             .and_then(|p| pt.table.get(&p))
             .map(|p| p.main_task)
-    };
-    if let Some(parent_tid) = parent_to_wake {
-        super::unblock_task(parent_tid);
+        {
+            super::unblock_task(parent_tid);
+        }
     }
     super::set_need_resched();
 }

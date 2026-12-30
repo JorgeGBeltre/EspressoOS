@@ -159,13 +159,20 @@ pub fn mount(path: &str, fs: Arc<dyn FileSystem>) -> KResult<()> {
 
 pub fn unmount(path: &str) -> KResult<()> {
     let norm = normalize(path)?;
-    let mut mounts = MOUNTS.lock();
-    let before = mounts.len();
-    mounts.retain(|m| m.path != norm);
-    if mounts.len() == before {
-        Err(KError::NotFound)
-    } else {
-        Ok(())
+    let removed = {
+        let mut mounts = MOUNTS.lock();
+        if let Some(idx) = mounts.iter().position(|m| m.path == norm) {
+            Some(mounts.remove(idx))
+        } else {
+            None
+        }
+    };
+    match removed {
+        Some(mp) => {
+            drop(mp);
+            Ok(())
+        }
+        None => Err(KError::NotFound),
     }
 }
 
@@ -294,35 +301,47 @@ pub fn child_mounts(dir_path: &str) -> KResult<Vec<(String, InodeKind)>> {
         format!("{}/", norm)
     };
 
-    let mounts = MOUNTS.lock();
-    let mut children = Vec::new();
-    for m in mounts.iter() {
-        if m.path != "/" && m.path.starts_with(&prefix) {
-            let rel = &m.path[prefix.len()..];
-            if !rel.is_empty() && !rel.contains('/') {
-                let kind = m.fs.root().kind();
-                children.push((rel.to_string(), kind));
+    let matched: Vec<(String, Arc<dyn FileSystem>)> = {
+        let mounts = MOUNTS.lock();
+        let mut out = Vec::new();
+        for m in mounts.iter() {
+            if m.path != "/" && m.path.starts_with(&prefix) {
+                let rel = &m.path[prefix.len()..];
+                if !rel.is_empty() && !rel.contains('/') {
+                    out.push((rel.to_string(), m.fs.clone()));
+                }
             }
         }
+        out
+    };
+
+    let mut children = Vec::with_capacity(matched.len());
+    for (rel, fs) in matched {
+        let kind = fs.root().kind();
+        children.push((rel, kind));
     }
     Ok(children)
 }
 
 pub fn list_mounts() -> Vec<(String, String)> {
     use alloc::string::ToString;
-    let mounts = MOUNTS.lock();
-    mounts
-        .iter()
-        .map(|m| (m.path.clone(), m.fs.name().to_string()))
+    let snap: Vec<(String, Arc<dyn FileSystem>)> = {
+        let mounts = MOUNTS.lock();
+        mounts.iter().map(|m| (m.path.clone(), m.fs.clone())).collect()
+    };
+    snap.into_iter()
+        .map(|(path, fs)| (path, fs.name().to_string()))
         .collect()
 }
 
 pub fn list_mount_stats() -> Vec<(String, String, super::inode::FsStat)> {
     use alloc::string::ToString;
-    let mounts = MOUNTS.lock();
-    mounts
-        .iter()
-        .map(|m| (m.path.clone(), m.fs.name().to_string(), m.fs.stat()))
+    let snap: Vec<(String, Arc<dyn FileSystem>)> = {
+        let mounts = MOUNTS.lock();
+        mounts.iter().map(|m| (m.path.clone(), m.fs.clone())).collect()
+    };
+    snap.into_iter()
+        .map(|(path, fs)| (path, fs.name().to_string(), fs.stat()))
         .collect()
 }
 

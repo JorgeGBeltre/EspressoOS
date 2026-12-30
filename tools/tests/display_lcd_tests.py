@@ -466,14 +466,22 @@ class DisplayArchitectureSafetyAndDocsTests(unittest.TestCase):
 
     def test_documentation_covers_es3c35p_and_contains_no_local_machine_paths(self) -> None:
         readme = _read_repo("README.md")
-        hw_doc = _read_repo("docs/HARDWARE_SUPPORT.md")
-        arch_doc = _read_repo("docs/ARCHITECTURE.md")
+        docs_to_check: list[tuple[str, str]] = [("README.md", readme)]
 
-        for doc_name, text in (
-            ("README.md", readme),
-            ("docs/HARDWARE_SUPPORT.md", hw_doc),
-            ("docs/ARCHITECTURE.md", arch_doc),
-        ):
+        # `docs/` is ignored by `.gitignore` and absent in clean CI checkouts; validate
+        # optional local supplementary docs when present without failing clean checkouts.
+        hw_path = os.path.join(REPO_ROOT, "docs", "HARDWARE_SUPPORT.md")
+        arch_path = os.path.join(REPO_ROOT, "docs", "ARCHITECTURE.md")
+        hw_doc: str | None = None
+        arch_doc: str | None = None
+        if os.path.isfile(hw_path):
+            hw_doc = _read_repo("docs/HARDWARE_SUPPORT.md")
+            docs_to_check.append(("docs/HARDWARE_SUPPORT.md", hw_doc))
+        if os.path.isfile(arch_path):
+            arch_doc = _read_repo("docs/ARCHITECTURE.md")
+            docs_to_check.append(("docs/ARCHITECTURE.md", arch_doc))
+
+        for doc_name, text in docs_to_check:
             self.assertNotIn("file:///", text, f"Forbidden file:/// URI in {doc_name}")
             self.assertIsNone(
                 re.search(r"[A-Za-z]:\\Users\\", text),
@@ -483,10 +491,14 @@ class DisplayArchitectureSafetyAndDocsTests(unittest.TestCase):
         self.assertIn("ES3C35P", readme)
         self.assertIn("ST77922", readme)
         self.assertIn("board-es3c35p", readme)
-        self.assertIn("ES3C35P", hw_doc)
-        self.assertIn("ST77922", hw_doc)
-        self.assertIn("GPIO41", hw_doc)
-        self.assertIn("ST77922", arch_doc)
+        self.assertIn("GPIO41", readme)
+        self.assertIn("fallback-serial", readme)
+        if hw_doc is not None:
+            self.assertIn("ES3C35P", hw_doc)
+            self.assertIn("ST77922", hw_doc)
+            self.assertIn("GPIO41", hw_doc)
+        if arch_doc is not None:
+            self.assertIn("ST77922", arch_doc)
 
     def test_display_irq_freedom_dma_timeout_and_ci_coverage(self) -> None:
         mod_src = _read_repo("kernel/src/display/mod.rs")

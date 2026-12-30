@@ -168,6 +168,9 @@ impl OtaUpdate {
             .checked_add(self.written)
             .ok_or(KError::InvalidArgument)?;
         let write_end = self.base.checked_add(end).ok_or(KError::InvalidArgument)?;
+        if write_at % 4 != 0 || (len % 4) != 0 {
+            return Err(KError::InvalidArgument);
+        }
 
         let sector = flash::SECTOR_SIZE as u32;
         if sector == 0 {
@@ -181,7 +184,17 @@ impl OtaUpdate {
                 .ok_or(KError::InvalidArgument)?;
         }
 
-        flash::write(write_at, data)?;
+        const OTA_WRITE_CHUNK: usize = 16 * 1024;
+        let mut off = 0usize;
+        while off < data.len() {
+            let take = (data.len() - off).min(OTA_WRITE_CHUNK);
+            flash::write(write_at + off as u32, &data[off..off + take])?;
+            crate::drivers::watchdog::feed();
+            off += take;
+            if off < data.len() && crate::scheduler::is_running() {
+                crate::scheduler::yield_now();
+            }
+        }
         self.written = end;
         Ok(())
     }

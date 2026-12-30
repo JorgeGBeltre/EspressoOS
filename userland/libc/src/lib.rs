@@ -276,13 +276,34 @@ pub fn yield_now() {
     unsafe { syscall(14, 0, 0, 0, 0, 0, 0); }
 }
 
-pub fn sleep_ms(ms: usize) {
-    if ms == 0 {
+pub fn sleep_ms_interruptible(mut remaining: usize) -> isize {
+    if remaining == 0 {
+        yield_now();
+        return 0;
+    }
+    while remaining > 0 {
+        let step = remaining.min(1_800_000);
+        let rc = unsafe { syscall(14, step, 0, 0, 0, 0, 0) };
+        if rc < 0 {
+            return rc;
+        }
+        remaining -= step;
+    }
+    0
+}
+
+pub fn sleep_ms(mut remaining: usize) {
+    if remaining == 0 {
         yield_now();
         return;
     }
-    unsafe {
-        syscall(14, ms, 0, 0, 0, 0, 0);
+    while remaining > 0 {
+        let step = remaining.min(1_800_000);
+        let rc = unsafe { syscall(14, step, 0, 0, 0, 0, 0) };
+        if rc < 0 {
+            break;
+        }
+        remaining -= step;
     }
 }
 

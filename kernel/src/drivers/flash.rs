@@ -11,7 +11,7 @@ use esp_storage::FlashStorage;
 pub const SECTOR_SIZE: usize = 4096;
 
 const WRITE_ALIGN: u32 = 4;
-const FLASH_BOUNCE_LEN: usize = 1024;
+const FLASH_BOUNCE_LEN: usize = 4096;
 // Must exceed esp_storage::FlashStorage::{read,write}'s hoisted 4096-byte
 // `MaybeUninit<FlashSectorBuffer>` stack slot plus ROM spiflash call frames.
 const FLASH_EXEC_STACK_LEN: usize = 12 * 1024;

@@ -587,7 +587,18 @@ impl FsState {
 
         let mut cur = dbase;
         let mut seq = 0u32;
+        let mut write_ops = 0u32;
         let mut new_ext: BTreeMap<u32, Vec<Extent>> = BTreeMap::new();
+
+        let mut flush_compact_rec = |at: u32, rec: &[u8]| -> KResult<()> {
+            flash::write(at, rec)?;
+            crate::drivers::watchdog::feed();
+            write_ops = write_ops.wrapping_add(1);
+            if crate::scheduler::is_running() && (write_ops & 3) == 0 {
+                crate::scheduler::yield_now();
+            }
+            Ok(())
+        };
 
         for (ino, parent, name, kind) in &plan {
             let rec = if *kind == InodeKind::Symlink {
@@ -612,7 +623,7 @@ impl FsState {
             if cur + rec.len() as u32 > dend {
                 return Err(KError::NoSpace);
             }
-            flash::write(cur, &rec)?;
+            flush_compact_rec(cur, &rec)?;
             cur += rec.len() as u32;
             seq += 1;
 
@@ -623,7 +634,7 @@ impl FsState {
                     if cur + arec.len() as u32 > dend {
                         return Err(KError::NoSpace);
                     }
-                    flash::write(cur, &arec)?;
+                    flush_compact_rec(cur, &arec)?;
                     cur += arec.len() as u32;
                     seq += 1;
                 }
@@ -649,7 +660,7 @@ impl FsState {
                         return Err(KError::NoSpace);
                     }
                     let data_flash = cur + HEADER_LEN as u32 + WRITE_DATA_OFF as u32;
-                    flash::write(cur, &rec)?;
+                    flush_compact_rec(cur, &rec)?;
                     exts.push(Extent {
                         off: coff,
                         len: clen,
@@ -666,7 +677,7 @@ impl FsState {
                     if cur + rec.len() as u32 > dend {
                         return Err(KError::NoSpace);
                     }
-                    flash::write(cur, &rec)?;
+                    flush_compact_rec(cur, &rec)?;
                     cur += rec.len() as u32;
                     seq += 1;
                 }
@@ -750,6 +761,7 @@ impl FsState {
         let end = base + self.geom.half_size;
         let mut cur = base;
         let mut hbuf = [0u8; HEADER_LEN];
+        let mut replayed = 0u32;
         loop {
             if cur + HEADER_LEN as u32 > end {
                 break;
@@ -875,6 +887,10 @@ impl FsState {
                 self.next_seq = h.seq + 1;
             }
             cur += total;
+            replayed = replayed.wrapping_add(1);
+            if (replayed & 63) == 0 {
+                crate::drivers::watchdog::feed();
+            }
         }
         self.cursor = cur;
         Ok(())
@@ -923,10 +939,15 @@ impl FsState {
     fn has_dirty_tail(&self, half: usize) -> KResult<bool> {
         let mut off = self.cursor;
         let end = self.half_end(half);
-        let mut buf = [0xFFu8; 256];
+        let mut buf = zeroed(SEC as usize);
+        let mut chunks = 0u32;
         while off < end {
             let take = core::cmp::min((end - off) as usize, buf.len());
             flash::read(off, &mut buf[..take])?;
+            chunks = chunks.wrapping_add(1);
+            if (chunks & 63) == 0 {
+                crate::drivers::watchdog::feed();
+            }
             if buf[..take].iter().any(|&b| b != 0xFF) {
                 return Ok(true);
             }

@@ -132,6 +132,7 @@ pub fn log_msg(msg: &str) {
         ring.push_bytes(b"\n");
         KLOG.lock.unlock();
     });
+    crate::display::mirror_klog_line(trimmed);
 }
 
 /// Captures a UTF-8 snapshot of the current kernel ring buffer for `/proc/dmesg`.

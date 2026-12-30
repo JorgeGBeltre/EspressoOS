@@ -12,6 +12,18 @@ pub const FBIO_GET_VSCREENINFO: u32 = 0x4600;
 pub const FBIO_CLEAR: u32 = 0x4601;
 pub const FBIO_FILL: u32 = 0x4602;
 pub const FBIO_INVERT: u32 = 0x4603;
+pub const FBIO_GET_DISPLAY_INFO: u32 = 0x4610;
+pub const FBIO_SET_BACKLIGHT: u32 = 0x4611;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FbDisplayInfo {
+    pub width: u16,
+    pub height: u16,
+    pub bpp: u8,
+    pub mode: u8,
+    pub reserved: u16,
+}
 
 static FRAMEBUFFER: Mutex<[u8; FB_SIZE]> = Mutex::new([0u8; FB_SIZE]);
 
@@ -40,7 +52,7 @@ impl Device for FramebufferDevice {
         Ok(count)
     }
 
-    fn ioctl(&self, cmd: u32, _arg: usize) -> KResult<usize> {
+    fn ioctl(&self, cmd: u32, arg: usize) -> KResult<usize> {
         match cmd {
             FBIO_GET_VSCREENINFO => {
                 // Return (width << 16) | height
@@ -65,6 +77,28 @@ impl Device for FramebufferDevice {
                 for b in fb.iter_mut() {
                     *b = !*b;
                 }
+                Ok(0)
+            }
+            FBIO_GET_DISPLAY_INFO => {
+                crate::syscall::handler::validate_user(arg, core::mem::size_of::<FbDisplayInfo>())?;
+                let (width, height, bpp, mode) = crate::display::info_packed();
+                let info = FbDisplayInfo {
+                    width,
+                    height,
+                    bpp,
+                    mode,
+                    reserved: 0,
+                };
+                unsafe {
+                    core::ptr::write_unaligned(arg as *mut FbDisplayInfo, info);
+                }
+                Ok(0)
+            }
+            FBIO_SET_BACKLIGHT => {
+                if crate::scheduler::process::caller_creds().0 != 0 {
+                    return Err(KError::PermissionDenied);
+                }
+                crate::display::set_backlight_user(arg != 0)?;
                 Ok(0)
             }
             _ => Err(KError::NotSupported),

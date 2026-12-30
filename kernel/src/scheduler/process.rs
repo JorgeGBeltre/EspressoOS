@@ -819,41 +819,46 @@ pub fn check_signals(save_frame: &mut esp_hal::xtensa_lx_rt::exception::Context)
         return false;
     }
 
-    let mut sig = 0;
-    for s in 1..32 {
-        if (proc.pending_signals & (1 << s)) != 0 {
-            sig = s;
-            break;
+    // Uncatchable fatal SIGKILL (9) always takes immediate precedence, even inside a handler.
+    if (proc.pending_signals & (1 << 9)) != 0 {
+        proc.pending_signals &= !(1 << 9);
+        drop(pt);
+        terminate_current_on_fault(-9);
+        return true;
+    }
+
+    let in_handler = proc.saved_signal_context.is_some();
+
+    for sig in 1..32 {
+        if (proc.pending_signals & (1 << sig)) == 0 {
+            continue;
         }
-    }
+        let handler = proc.signal_handlers[sig];
+        let restorer = proc.signal_restorers[sig];
 
-    if sig == 0 {
-        return false;
-    }
-
-    proc.pending_signals &= !(1 << sig);
-
-    let handler = proc.signal_handlers[sig];
-    let restorer = proc.signal_restorers[sig];
-
-    if handler == 0 {
-        if sig == 9 || sig == 2 || sig == 15 {
-            drop(pt);
-            terminate_current_on_fault(-(sig as i32));
-            return true;
+        if handler == 0 {
+            proc.pending_signals &= !(1 << sig);
+            if sig == 2 || sig == 15 {
+                drop(pt);
+                terminate_current_on_fault(-(sig as i32));
+                return true;
+            }
+            continue;
         }
-        return false;
+
+        // Preserve catchable signals in `pending_signals` while another handler is running;
+        // `sys_sigreturn` clears `saved_signal_context` so the next return delivers it.
+        if in_handler {
+            continue;
+        }
+
+        proc.pending_signals &= !(1 << sig);
+        proc.saved_signal_context = Some(*save_frame);
+        save_frame.PC = handler as u32;
+        save_frame.A2 = sig as u32;
+        save_frame.A0 = restorer as u32;
+        return true;
     }
 
-    if proc.saved_signal_context.is_some() {
-        return false;
-    }
-
-    proc.saved_signal_context = Some(*save_frame);
-
-    save_frame.PC = handler as u32;
-    save_frame.A2 = sig as u32;
-    save_frame.A0 = restorer as u32;
-
-    true
+    false
 }

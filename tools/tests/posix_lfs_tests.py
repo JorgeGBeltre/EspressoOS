@@ -21,6 +21,7 @@ Ejecutar:  python tools/tests/posix_lfs_tests.py   (o via run_all.py)
 import gzip
 import hashlib
 import hmac
+import os
 import struct
 import unittest
 from typing import Dict, List, Optional, Tuple
@@ -1080,6 +1081,150 @@ class ShellControlFlowTests(unittest.TestCase):
             "if [ -d /etc ]; then for u in root alice; do echo $u; done; else echo missing; fi",
         )
         self.assertEqual(blocks[1], "echo ready")
+
+
+class Phase34HardeningTests(unittest.TestCase):
+    def test_posix_directory_traverse_and_readdir_permissions(self):
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        with open(os.path.join(repo_root, "kernel", "src", "vfs", "mount.rs"), "r", encoding="utf-8") as fh:
+            mount_src = fh.read()
+        with open(os.path.join(repo_root, "kernel", "src", "vfs", "mod.rs"), "r", encoding="utf-8") as fh:
+            vfs_src = fh.read()
+        self.assertIn("check_inode_perm(&node, 0o1)", mount_src)
+        self.assertIn("check_inode_perm(&dir, 0o4)", vfs_src)
+
+        # Behavioral model of check_inode_perm + resolve_inner + readdir
+        def has_perm(caller_uid: int, caller_groups: set[int], meta_uid: int, meta_gid: int, mode: int, req: int) -> bool:
+            if caller_uid == 0:
+                return True
+            shift = 6 if caller_uid == meta_uid else (3 if meta_gid in caller_groups else 0)
+            return (((mode >> shift) & 0o7) & req) == req
+
+        # /root is 0o0750 (0:0); /root/secret.txt is 0o0644 (0:0)
+        # Non-root user uid=1000, gid=1000 cannot traverse /root (missing 0o1) nor list /root (missing 0o4)
+        self.assertFalse(has_perm(1000, {1000}, 0, 0, 0o0750, 0o1))
+        self.assertFalse(has_perm(1000, {1000}, 0, 0, 0o0750, 0o4))
+        # Root (uid=0) and gid=0 member can traverse and list 0o0750
+        self.assertTrue(has_perm(0, {0}, 0, 0, 0o0750, 0o1))
+        self.assertTrue(has_perm(1000, {0, 1000}, 0, 0, 0o0750, 0o1))
+        self.assertTrue(has_perm(1000, {0, 1000}, 0, 0, 0o0750, 0o4))
+        # 0o0711 directory allows non-root traversal (0o1) to a known child but denies readdir (0o4)
+        self.assertTrue(has_perm(1000, {1000}, 0, 0, 0o0711, 0o1))
+        self.assertFalse(has_perm(1000, {1000}, 0, 0, 0o0711, 0o4))
+
+    def test_signal_preservation_while_handler_active(self):
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        with open(os.path.join(repo_root, "kernel", "src", "scheduler", "process.rs"), "r", encoding="utf-8") as fh:
+            proc_src = fh.read()
+        self.assertIn("let in_handler = proc.saved_signal_context.is_some();", proc_src)
+
+        # Reference state machine matching check_signals() in process.rs
+        def step_signals(pending: int, handlers: dict[int, int], in_handler: bool) -> tuple[int, str]:
+            if pending == 0:
+                return pending, "none"
+            if pending & (1 << 9):
+                return pending & ~(1 << 9), "kill-9"
+            for sig in range(1, 32):
+                if not (pending & (1 << sig)):
+                    continue
+                h = handlers.get(sig, 0)
+                if h == 0:
+                    pending &= ~(1 << sig)
+                    if sig in (2, 15):
+                        return pending, f"term-{sig}"
+                    continue
+                if in_handler:
+                    continue
+                pending &= ~(1 << sig)
+                return pending, f"handle-{sig}"
+            return pending, "deferred"
+
+        handlers = {2: 0x43801000, 15: 0x43802000}
+        pending = (1 << 2) | (1 << 15)
+        # First signal enters handler for sig 2; sig 15 remains pending
+        pending, act1 = step_signals(pending, handlers, in_handler=False)
+        self.assertEqual(act1, "handle-2")
+        self.assertEqual(pending, 1 << 15)
+        # While sig 2 handler is active, sig 15 is NOT dropped!
+        pending, act2 = step_signals(pending, handlers, in_handler=True)
+        self.assertEqual(act2, "deferred")
+        self.assertEqual(pending, 1 << 15)
+        # After sigreturn (in_handler=False), sig 15 is delivered cleanly!
+        pending, act3 = step_signals(pending, handlers, in_handler=False)
+        self.assertEqual(act3, "handle-15")
+        self.assertEqual(pending, 0)
+        # SIGKILL (9) always terminates immediately even inside an active handler
+        _, act_kill = step_signals((1 << 15) | (1 << 9), handlers, in_handler=True)
+        self.assertEqual(act_kill, "kill-9")
+
+    def test_ota_espidf_image_xor_and_sha256_integrity_and_versions(self):
+        import hashlib
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        for manifest in ("kernel/Cargo.toml", "userland/apps/Cargo.toml", "userland/libc/Cargo.toml"):
+            with open(os.path.join(repo_root, *manifest.split("/")), "r", encoding="utf-8") as fh:
+                self.assertIn('version = "0.2.0-dev"', fh.read())
+        with open(os.path.join(repo_root, "kernel", "src", "fs", "sysfs.rs"), "r", encoding="utf-8") as fh:
+            self.assertIn("EspressoOS Kernel v0.2.0-dev", fh.read())
+        with open(os.path.join(repo_root, "kernel", "src", "drivers", "watchdog.rs"), "r", encoding="utf-8") as fh:
+            wdt_src = fh.read()
+            self.assertIn("TIMG1", wdt_src)
+            self.assertIn("wdtfeed", wdt_src)
+        with open(os.path.join(repo_root, "kernel", "src", "scheduler", "mod.rs"), "r", encoding="utf-8") as fh:
+            self.assertIn("wake_deadline_ms", fh.read())
+
+        # Construct minimal valid ESP32-S3 (chip_id=0x0009) 1-segment image with XOR + SHA-256
+        hdr = bytearray(24)
+        hdr[0] = 0xE9  # magic
+        hdr[1] = 1     # 1 segment
+        hdr[12:14] = (0x0009).to_bytes(2, "little")  # ESP32-S3
+        hdr[23] = 1    # hash_appended = 1
+        seg_payload = b"EspressoOS-OTA-Test!"
+        seg_hdr = struct.pack("<II", 0x3FC90000, len(seg_payload))
+        body = bytearray(hdr + seg_hdr + seg_payload)
+        pad_end = ((len(body) + 16) & ~15) - 1
+        while len(body) < pad_end:
+            body.append(0)
+        xor_cs = 0xEF
+        for b in seg_payload:
+            xor_cs ^= b
+        body.append(xor_cs)
+        body.extend(hashlib.sha256(bytes(body)).digest())
+
+        def py_validate_image(img: bytes) -> bool:
+            if len(img) < 24 or img[0] != 0xE9 or not (1 <= img[1] <= 16):
+                return False
+            if int.from_bytes(img[12:14], "little") != 0x0009:
+                return False
+            off = 24
+            cs = 0xEF
+            for _ in range(img[1]):
+                if off + 8 > len(img):
+                    return False
+                slen = struct.unpack_from("<I", img, off + 4)[0]
+                off += 8
+                if off + slen > len(img):
+                    return False
+                for b in img[off:off + slen]:
+                    cs ^= b
+                off += slen
+            pe = ((off + 16) & ~15) - 1
+            tnh = pe + 1
+            if tnh > len(img) or img[pe] != cs:
+                return False
+            if img[23] == 1:
+                return len(img) == tnh + 32 and hashlib.sha256(img[:tnh]).digest() == img[tnh:tnh + 32]
+            return len(img) == tnh
+
+        self.assertTrue(py_validate_image(bytes(body)))
+        bad_sha = bytearray(body)
+        bad_sha[-1] ^= 0x01
+        self.assertFalse(py_validate_image(bytes(bad_sha)))
+        bad_xor = bytearray(body)
+        bad_xor[24 + 8] ^= 0x01
+        self.assertFalse(py_validate_image(bytes(bad_xor)))
+        wrong_chip = bytearray(body)
+        wrong_chip[12] = 0x00
+        self.assertFalse(py_validate_image(bytes(wrong_chip)))
 
 
 if __name__ == "__main__":

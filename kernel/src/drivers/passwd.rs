@@ -390,7 +390,7 @@ pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8;
     out
 }
 
-pub const PBKDF2_ROUNDS: u32 = 1000;
+pub const PBKDF2_ROUNDS: u32 = 10_000;
 
 fn hash_field(password: &[u8]) -> KResult<String> {
     if password.is_empty() || password.contains(&b':') || password.contains(&b'\n') {
@@ -403,7 +403,7 @@ fn hash_field(password: &[u8]) -> KResult<String> {
 
     let hash = pbkdf2_hmac_sha256(password, &salt, PBKDF2_ROUNDS);
 
-    let mut field = String::from("$pbkdf2-sha256$i=1000$");
+    let mut field = alloc::format!("$pbkdf2-sha256$i={}$", PBKDF2_ROUNDS);
     for b in salt {
         hex_push(b, &mut field);
     }

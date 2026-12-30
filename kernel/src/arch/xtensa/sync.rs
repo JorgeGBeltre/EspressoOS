@@ -187,3 +187,63 @@ impl<T: ?Sized> Drop for MutexGuard<'_, T> {
         interrupts::restore(self.irq_state);
     }
 }
+
+/// Cooperative task-context mutex that serializes tasks WITHOUT masking CPU interrupts.
+/// Must never be acquired from an ISR; contended callers yield cooperatively to the scheduler.
+pub struct TaskMutex<T: ?Sized> {
+    lock: SpinLock,
+    data: UnsafeCell<T>,
+}
+
+unsafe impl<T: ?Sized + Send> Send for TaskMutex<T> {}
+unsafe impl<T: ?Sized + Send> Sync for TaskMutex<T> {}
+
+impl<T> TaskMutex<T> {
+    pub const fn new(value: T) -> Self {
+        Self {
+            lock: SpinLock::new(),
+            data: UnsafeCell::new(value),
+        }
+    }
+}
+
+impl<T: ?Sized> TaskMutex<T> {
+    pub fn lock(&self) -> TaskMutexGuard<'_, T> {
+        while !self.lock.try_lock() {
+            if crate::scheduler::is_running() {
+                crate::scheduler::yield_now();
+            } else {
+                crate::scheduler::core_sync::poll_park_request_iram();
+                core::hint::spin_loop();
+            }
+        }
+        TaskMutexGuard {
+            mutex: self,
+            _not_send: PhantomData,
+        }
+    }
+}
+
+pub struct TaskMutexGuard<'a, T: ?Sized> {
+    mutex: &'a TaskMutex<T>,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl<T: ?Sized> Deref for TaskMutexGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        unsafe { &*self.mutex.data.get() }
+    }
+}
+
+impl<T: ?Sized> DerefMut for TaskMutexGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.mutex.data.get() }
+    }
+}
+
+impl<T: ?Sized> Drop for TaskMutexGuard<'_, T> {
+    fn drop(&mut self) {
+        self.mutex.lock.unlock();
+    }
+}

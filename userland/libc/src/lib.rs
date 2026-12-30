@@ -277,9 +277,12 @@ pub fn yield_now() {
 }
 
 pub fn sleep_ms(ms: usize) {
-    let start = uptime_ms();
-    while uptime_ms().wrapping_sub(start) < ms {
+    if ms == 0 {
         yield_now();
+        return;
+    }
+    unsafe {
+        syscall(14, ms, 0, 0, 0, 0, 0);
     }
 }
 

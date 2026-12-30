@@ -924,6 +924,8 @@ pub fn net_task(_arg: usize) {
     }
     let ota_handle = sockets_set.add(ota_sock);
     let mut ota_receiving = false;
+    let mut ota_last_rx_ms: u64 = 0;
+    const OTA_RX_IDLE_TIMEOUT_MS: u64 = 30_000;
 
     let mut have_ip = false;
     // Estado de asociación rastreado entre iteraciones: entramos aquí ya asociados
@@ -937,6 +939,7 @@ pub fn net_task(_arg: usize) {
     *NET_SOCKETS.lock() = Some(sockets_set);
 
     loop {
+        let mut did_work = false;
         {
             let t = now_smoltcp();
 
@@ -946,6 +949,9 @@ pub fn net_task(_arg: usize) {
                 {
                     let mut q = WIFI_CMD_QUEUE.lock();
                     wcmds.extend(q.drain(..));
+                }
+                if !wcmds.is_empty() {
+                    did_work = true;
                 }
                 for wc in wcmds {
                     // El helper toca sólo el controller; si hubo (re)connect/
@@ -967,6 +973,9 @@ pub fn net_task(_arg: usize) {
             let sockets = sockets_guard.as_mut().unwrap();
 
             let cmds: Vec<NetCmd> = NET_CMD_QUEUE.lock().drain(..).collect();
+            if !cmds.is_empty() {
+                did_work = true;
+            }
 
             if reconnect_dhcp || dhcp_reset_pending {
                 iface.update_ip_addrs(|a| {
@@ -1023,11 +1032,17 @@ pub fn net_task(_arg: usize) {
             // Sólo interactuamos con el dispositivo esp-wifi (iface.poll) cuando hay
             // enlace: hacer poll/transmit sin asociación puede colgar el driver.
             if associated {
-                let _ = iface.poll(t, &mut device, sockets);
+                if matches!(
+                    iface.poll(t, &mut device, sockets),
+                    smoltcp::iface::PollResult::SocketStateChanged
+                ) {
+                    did_work = true;
+                }
                 for _ in 0..8 {
                     if !device.has_loopback_pending() {
                         break;
                     }
+                    did_work = true;
                     let _ = iface.poll(t, &mut device, sockets);
                 }
             }
@@ -1199,33 +1214,48 @@ pub fn net_task(_arg: usize) {
                 let sock = sockets.get_mut::<tcp::Socket>(ota_handle);
 
                 if !sock.is_open() {
+                    if ota_receiving {
+                        crate::ota::rx_abort_staging();
+                        ota_receiving = false;
+                    }
                     let _ = sock.listen(OTA_PORT);
-                    ota_receiving = false;
                 }
                 if sock.is_active() {
                     if !ota_receiving {
                         crate::ota::rx_begin();
                         ota_receiving = true;
+                        ota_last_rx_ms = uptime_ms();
                         println!("[ota] receiving image on port {}...", OTA_PORT);
                     }
                     if sock.can_recv() {
                         if let Ok(n) = sock.recv_slice(&mut buf) {
                             if n > 0 {
+                                ota_last_rx_ms = uptime_ms();
                                 if let Err(e) = crate::ota::rx_push(&buf[..n]) {
-                                    println!("[ota] ERROR while buffering: {:?}", e);
-                                    crate::ota::rx_clear();
-                                    sock.close();
+                                    println!("[ota] rejected invalid image stream: {:?}", e);
+                                    crate::ota::rx_abort_staging();
+                                    sock.abort();
                                     ota_receiving = false;
                                 }
                             }
                         }
                     }
-                    if ota_receiving && !sock.may_recv() {
-                        let total = crate::ota::rx_len();
-                        println!(
-                            "[ota] image received: {} bytes. Flash with 'ota apply' (best from the console).",
-                            total
-                        );
+                    if ota_receiving && uptime_ms().saturating_sub(ota_last_rx_ms) > OTA_RX_IDLE_TIMEOUT_MS {
+                        println!("[ota] transfer idle timeout ({}s); aborting staging", OTA_RX_IDLE_TIMEOUT_MS / 1000);
+                        crate::ota::rx_abort_staging();
+                        sock.abort();
+                        ota_receiving = false;
+                    } else if ota_receiving && !sock.may_recv() {
+                        match crate::ota::rx_commit() {
+                            Ok(total) => println!(
+                                "[ota] verified ESP32-S3 image staged: {} bytes. Flash with 'ota apply' (best from the console).",
+                                total
+                            ),
+                            Err(e) => println!(
+                                "[ota] rejected corrupt/incomplete image on EOF: {:?}",
+                                e
+                            ),
+                        }
                         sock.close();
                         ota_receiving = false;
                     }
@@ -1235,13 +1265,22 @@ pub fn net_task(_arg: usize) {
             // Segunda pasada de poll para transmitir inmediatamente cualquier eco o datos
             // generados por SSH/ECHO en esta iteración sin esperar al siguiente turno de net_task.
             if associated {
-                let _ = iface.poll(t, &mut device, sockets);
+                if matches!(
+                    iface.poll(t, &mut device, sockets),
+                    smoltcp::iface::PollResult::SocketStateChanged
+                ) {
+                    did_work = true;
+                }
                 for _ in 0..8 {
                     if !device.has_loopback_pending() {
                         break;
                     }
+                    did_work = true;
                     let _ = iface.poll(t, &mut device, sockets);
                 }
+            }
+            if ota_receiving || ssh_slots.iter().any(|s| s.active) {
+                did_work = true;
             }
 
             {
@@ -1294,6 +1333,10 @@ pub fn net_task(_arg: usize) {
             }
         }
 
-        scheduler::yield_now();
+        if did_work {
+            scheduler::yield_now();
+        } else {
+            scheduler::sleep_ms(10);
+        }
     }
 }

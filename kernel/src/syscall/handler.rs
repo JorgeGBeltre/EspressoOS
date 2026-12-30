@@ -545,6 +545,9 @@ fn sys_chdir(args: &[usize]) -> isize {
             if inode.kind() != crate::vfs::InodeKind::Dir {
                 return KError::NotADirectory.as_errno();
             }
+            if let Err(e) = crate::vfs::check_inode_perm(&inode, 0o1) {
+                return e.as_errno();
+            }
         }
         Err(e) => return e.as_errno(),
     }
@@ -628,8 +631,13 @@ fn sys_sbrk(_args: &[usize]) -> isize {
     core::cmp::min(free, isize::MAX as usize) as isize
 }
 
-fn sys_yield(_args: &[usize]) -> isize {
-    crate::scheduler::set_need_resched();
+fn sys_yield(args: &[usize]) -> isize {
+    let sleep_ms = arg(args, 0);
+    if sleep_ms > 0 {
+        crate::scheduler::sleep_ms((sleep_ms as u64).min(3_600_000));
+    } else {
+        crate::scheduler::set_need_resched();
+    }
     0
 }
 

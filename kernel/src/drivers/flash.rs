@@ -334,6 +334,7 @@ pub fn erase_sector(offset: u32) -> KResult<()> {
         ERASE_OPS.fetch_add(1, Ordering::Relaxed);
         WRITE_OPS.fetch_add(1, Ordering::Relaxed);
         WRITE_SECTORS.fetch_add((SECTOR_SIZE / 512) as u32, Ordering::Relaxed);
+        crate::drivers::watchdog::feed();
     }
     res
 }

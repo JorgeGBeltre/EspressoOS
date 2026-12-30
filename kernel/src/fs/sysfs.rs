@@ -71,6 +71,9 @@ impl Inode for SysFsRoot {
         if name == "power" {
             return Ok(Arc::new(SysFsFile::Power));
         }
+        if name == "display" {
+            return Ok(Arc::new(SysFsFile::Display));
+        }
         Err(KError::NotFound)
     }
 
@@ -117,6 +120,13 @@ impl Inode for SysFsRoot {
                 ino: 5,
             }));
         }
+        if index == 6 {
+            return Ok(Some(DirEntry {
+                name: "display".to_string(),
+                kind: InodeKind::File,
+                ino: 6,
+            }));
+        }
         Ok(None)
     }
 }
@@ -126,6 +136,7 @@ enum SysFsFile {
     Smp,
     Pms,
     Power,
+    Display,
 }
 
 impl Inode for SysFsFile {
@@ -141,7 +152,7 @@ impl Inode for SysFsFile {
         // Estado por lectura (D-8). Las ACCIONES feature-gated (`pms world1`) siguen en el
         // shell del kernel hasta SP4; aquí solo se expone el estado.
         let content: String = match self {
-            SysFsFile::KernelInfo => String::from("EspressoOS Kernel v0.1.0\n"),
+            SysFsFile::KernelInfo => String::from("EspressoOS Kernel v0.2.0-dev\n"),
             SysFsFile::Smp => {
                 let core = crate::scheduler::core_sync::current_core_id();
                 if cfg!(feature = "smp") {
@@ -176,6 +187,7 @@ impl Inode for SysFsFile {
                      dvfs: disabled\n"
                 )
             }
+            SysFsFile::Display => crate::display::sysfs_report(),
         };
 
         let bytes = content.as_bytes();

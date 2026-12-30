@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use libc::{println, uptime_ms, yield_now};
+use libc::{println, sleep_ms, uptime_ms};
 
 /// Holds its slot long enough for a second instance to overlap it.
 ///
@@ -47,9 +47,7 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     let ms = secs.saturating_mul(1000);
     let start = uptime_ms();
     println!("sleep: start t={}", start);
-    while uptime_ms().wrapping_sub(start) < ms {
-        yield_now();
-    }
+    sleep_ms(ms);
     println!("sleep: end   t={}", uptime_ms());
     0
 }
